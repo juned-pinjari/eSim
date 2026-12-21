@@ -56,6 +56,7 @@ jobs:
             src/configuration/tests/test_dialog_hygiene.py \
             src/maker/tests/test_openroad_netlist_elaboration.py \
             src/maker/tests/test_openroad_macro_harvesting.py \
+            src/maker/tests/test_openroad_constraints_panel.py \
             -v
 
       - name: Validate shell installer syntax

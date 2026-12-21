@@ -104,6 +104,88 @@ except ImportError:
 
 
 
+# Signal routing range of each ORFS platform, lowest to highest layer. Adjacent
+# layers route in alternate directions. "clk_min" is the platform's lowest clock
+# layer (None if it has no separate one); "io_h"/"io_v" are its I/O pin layers.
+ROUTING_LAYER_SPECS = {
+    "sky130hd": {
+        "layers": ("met1", "met2", "met3", "met4", "met5"),
+        "clk_min": "met3", "io_h": "met3", "io_v": "met2",
+    },
+    "nangate45": {
+        "layers": ("metal2", "metal3", "metal4", "metal5", "metal6",
+                   "metal7", "metal8", "metal9", "metal10"),
+        "clk_min": "metal4", "io_h": "metal5", "io_v": "metal6",
+    },
+    "gf180": {
+        "layers": ("Metal2", "Metal3", "Metal4", "Metal5"),
+        "clk_min": None, "io_h": "Metal3", "io_v": "Metal4",
+    },
+    "ihp-sg13g2": {
+        "layers": ("Metal2", "Metal3", "Metal4", "Metal5"),
+        "clk_min": None, "io_h": "Metal3", "io_v": "Metal2",
+    },
+}
+
+
+def get_routing_layers(platform):
+    """Return the selectable signal routing layers of a platform, lowest first."""
+    return ROUTING_LAYER_SPECS.get(platform, {}).get("layers", ())
+
+
+def resolve_routing_layers(platform, min_layer=None, max_layer=None):
+    """
+    Turn a min/max routing layer choice into ORFS config.mk variables.
+
+    An empty value keeps the platform default for that end of the range. The clock
+    and I/O pin layers are moved into the range when it would exclude them, because
+    ORFS otherwise stops with ODB-0137 or places pins on a reserved layer.
+    The power grid is not affected.
+
+    Returns a dict of variable name to layer, empty when both values are empty.
+    Raises ValueError with a user-readable message for an invalid choice.
+    """
+    min_layer = str(min_layer or "").strip()
+    max_layer = str(max_layer or "").strip()
+    if not min_layer and not max_layer:
+        return {}
+
+    spec = ROUTING_LAYER_SPECS.get(platform)
+    if spec is None:
+        raise ValueError(f"Routing layer limits are not supported for platform '{platform}'.")
+    layers = spec["layers"]
+    for label, name in (("Minimum", min_layer), ("Maximum", max_layer)):
+        if name and name not in layers:
+            raise ValueError(
+                f"{label} routing layer '{name}' is not available on {platform}. "
+                f"Choose one of: {', '.join(layers)}."
+            )
+
+    low = layers.index(min_layer) if min_layer else 0
+    high = layers.index(max_layer) if max_layer else len(layers) - 1
+    if high <= low:
+        raise ValueError(
+            f"The routing range {layers[low]} to {layers[high]} is too small. The maximum layer must be "
+            "above the minimum, so that both horizontal and vertical wires can be routed."
+        )
+
+    result = {"MIN_ROUTING_LAYER": layers[low], "MAX_ROUTING_LAYER": layers[high]}
+    if spec["clk_min"]:
+        clk = min(max(layers.index(spec["clk_min"]), low), high - 1)
+        if layers[clk] != spec["clk_min"]:
+            result["MIN_CLK_ROUTING_LAYER"] = layers[clk]
+    for var, default in (("IO_PLACER_H", spec["io_h"]), ("IO_PLACER_V", spec["io_v"])):
+        idx = layers.index(default)
+        # Move two layers at a time to keep the routing direction
+        while idx > high:
+            idx -= 2
+        while idx < low:
+            idx += 2
+        if layers[idx] != default:
+            result[var] = layers[idx]
+    return result
+
+
 def diagnose_stage_failure(log_text: str, stage_name: str = "flow") -> dict:
     """
     Analyzes OpenROAD / Yosys execution logs using pattern-matching heuristics
@@ -1930,7 +2012,8 @@ class OpenROADBridge:
                        platform=None, top_module_override=None, project_dir=None, log_callback=None,
                        macro_dir=None, macro_halo=None, sdc_file=None, macro_placement_tcl=None,
                        synth_hierarchical=None, sizing_mode=None, core_aspect_ratio=None,
-                       die_area=None, core_area=None, core_margin=None, io_constraints_tcl=None, **kwargs):
+                       die_area=None, core_area=None, core_margin=None, io_constraints_tcl=None,
+                       min_routing_layer=None, max_routing_layer=None, **kwargs):
         """
         Prepares design directory in designs/<platform>/<project_name> with config.mk,
         SDC timing constraints, and Verilog sources.
@@ -1947,6 +2030,7 @@ class OpenROADBridge:
         core_area = core_area or kwargs.get('core_area')
         core_margin = core_margin or kwargs.get('core_margin') or kwargs.get('margin')
         io_constraints_tcl = io_constraints_tcl or kwargs.get('io_constraints')
+        routing_layers = resolve_routing_layers(plat, min_routing_layer, max_routing_layer)
 
         all_v_files = []
         use_hierarchical = False
@@ -2526,6 +2610,18 @@ class OpenROADBridge:
             except Exception:
                 pass
             config_lines.append(f"export IO_CONSTRAINTS = $(FLOW_HOME)/designs/esim/$(PLATFORM)/{safe_proj}/io_constraints.tcl")
+
+        # "override" is needed because some platforms (e.g. nangate45) assign these
+        # variables with "=" after this file is read, which would discard a plain export.
+        for var, layer in routing_layers.items():
+            config_lines.append(f"export override {var} = {layer}")
+        if routing_layers:
+            self.emit_log(
+                f"Signal routing limited to {routing_layers['MIN_ROUTING_LAYER']} - "
+                f"{routing_layers['MAX_ROUTING_LAYER']} on {plat}.",
+                level="INFO",
+                callback=log_callback
+            )
 
         config_lines.append("")
 

@@ -74,20 +74,29 @@ except ImportError:
 
 # Relative / local import of bridge
 try:
-    from maker.openroad_bridge import OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat
+    from maker.openroad_bridge import (
+        OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+        get_routing_layers, resolve_routing_layers
+    )
 except ImportError:
     try:
-        from openroad_bridge import OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat
+        from openroad_bridge import (
+            OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+            get_routing_layers, resolve_routing_layers
+        )
     except ImportError:
         try:
             from eSim_OpenROAD_Integration.openroad_bridge import (
-                OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat
+                OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+                get_routing_layers, resolve_routing_layers
             )
         except ImportError:
             OpenROADBridge = None
             diagnose_stage_failure = None
             get_log_timestamp = None
             top_module_name_compat = None
+            get_routing_layers = None
+            resolve_routing_layers = None
 
 
 
@@ -131,18 +140,22 @@ DEFAULT_OPENROAD_SETTINGS = {
     "sdc_file": "",
     "macro_placement_tcl": "",
     "io_constraints_tcl": "",
+    "min_routing_layer": "",
+    "max_routing_layer": "",
 }
 
 # Physical layout and custom constraint paths that must NEVER leak across projects via global QSettings
 PROJECT_SPECIFIC_KEYS = {
     "sizing_mode", "die_area", "core_area", "macro_halo",
-    "sdc_file", "macro_placement_tcl", "io_constraints_tcl"
+    "sdc_file", "macro_placement_tcl", "io_constraints_tcl",
+    "min_routing_layer", "max_routing_layer"
 }
 
 
 def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_aspect_ratio=None,
                          core_margin=None, die_area=None, core_area=None, macro_halo=None,
-                         sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None):
+                         sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None,
+                         platform=None, min_routing_layer=None, max_routing_layer=None):
     """
     Pure stateless validation helper for physical floorplanning and timing constraints.
     Returns:
@@ -160,6 +173,8 @@ def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_as
         "sdc_file": None,
         "macro_placement_tcl": None,
         "io_constraints_tcl": None,
+        "min_routing_layer": None,
+        "max_routing_layer": None,
     }
 
     # 1. Sizing mode validation
@@ -325,6 +340,17 @@ def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_as
             if os.path.getsize(clean_path) == 0:
                 return False, f"{label} file exists but is empty (0 bytes):\n'{clean_path}'", field_name, {}
             sanitized[field_name] = clean_path
+
+    # 7. Routing layer range (optional, names depend on the PDK)
+    min_layer = str(min_routing_layer or "").strip()
+    max_layer = str(max_routing_layer or "").strip()
+    if (min_layer or max_layer) and resolve_routing_layers is not None:
+        try:
+            resolve_routing_layers(platform, min_layer, max_layer)
+        except ValueError as e:
+            return False, str(e), "max_routing_layer" if max_layer else "min_routing_layer", {}
+    sanitized["min_routing_layer"] = min_layer or None
+    sanitized["max_routing_layer"] = max_layer or None
 
     return True, "", "", sanitized
 
@@ -506,7 +532,8 @@ class OpenROADWorker(QThread):
                  project_dir=None, target_stage="all", clean=False, platform="sky130hd",
                  top_module_override=None, sizing_mode="auto", core_aspect_ratio=None,
                  die_area=None, core_area=None, core_margin=None, macro_halo=None,
-                 sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None, **kwargs):
+                 sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None,
+                 min_routing_layer=None, max_routing_layer=None, **kwargs):
         super().__init__()
         self.bridge = bridge
         self.project_name = project_name
@@ -527,6 +554,8 @@ class OpenROADWorker(QThread):
         self.sdc_file = sdc_file
         self.macro_placement_tcl = macro_placement_tcl
         self.io_constraints_tcl = io_constraints_tcl
+        self.min_routing_layer = min_routing_layer
+        self.max_routing_layer = max_routing_layer
 
     def run(self):
         try:
@@ -549,7 +578,9 @@ class OpenROADWorker(QThread):
                 macro_halo=self.macro_halo,
                 sdc_file=self.sdc_file,
                 macro_placement_tcl=self.macro_placement_tcl,
-                io_constraints_tcl=self.io_constraints_tcl
+                io_constraints_tcl=self.io_constraints_tcl,
+                min_routing_layer=self.min_routing_layer,
+                max_routing_layer=self.max_routing_layer
             )
             clk_status = "Sequential (Clock port detected)" if has_clk else "Combinational (Virtual clock)"
             self.log_line.emit(f"[INFO] Circuit architecture: {clk_status} | Top module: {top_mod}\n")
@@ -1074,7 +1105,7 @@ class OpenROADViewerWidget(QWidget):
             for cb in self.view_combos:
                 cb.setStyleSheet(input_css)
 
-        for combo_name in ('pdk_combo', 'input_combo', 'top_mod_combo', 'combo_log_filter', 'layout_view_combo', 'cts_view_combo', 'diag_view_combo'):
+        for combo_name in ('pdk_combo', 'input_combo', 'top_mod_combo', 'combo_log_filter', 'layout_view_combo', 'cts_view_combo', 'diag_view_combo', 'min_layer_combo', 'max_layer_combo'):
             if hasattr(self, combo_name):
                 getattr(self, combo_name).setStyleSheet(input_css)
 
@@ -1347,6 +1378,7 @@ class OpenROADViewerWidget(QWidget):
                     self.margin_edit.setText("25.0")
             elif hasattr(self, 'margin_edit') and self.margin_edit.text().strip() in ("25.0", "25"):
                 self.margin_edit.setText("2.0")
+            self.update_routing_layer_choices()
             self.refresh_metrics_and_views()
             self.update_stage_pills()
             self.rehydrate_console()
@@ -1356,6 +1388,18 @@ class OpenROADViewerWidget(QWidget):
                 self.log_console.appendPlainText(f"[WARN] Error updating platform to {self.current_platform()}: {e}\n")
             if hasattr(self, 'status_bar'):
                 self.status_bar.setText(f"Platform selection advisory: {e}")
+
+    def update_routing_layer_choices(self, min_layer="", max_layer=""):
+        """Lists the selected PDK's routing layers and selects the given ones, or the PDK default."""
+        if not hasattr(self, 'min_layer_combo') or get_routing_layers is None:
+            return
+        layers = get_routing_layers(self.current_platform())
+        for combo, selected in ((self.min_layer_combo, min_layer), (self.max_layer_combo, max_layer)):
+            combo.clear()
+            combo.addItem("PDK default", "")
+            for layer in layers:
+                combo.addItem(layer, layer)
+            combo.setCurrentIndex(layers.index(selected) + 1 if selected in layers else 0)
 
     def toggle_constraints_accordion(self):
         """Toggles the collapsible accordion for advanced Track 1 constraints."""
@@ -1603,6 +1647,7 @@ class OpenROADViewerWidget(QWidget):
 
         target_pdk = s.get("platform", "sky130hd")
         self.set_platform(target_pdk, trigger_save=False)
+        self.update_routing_layer_choices(s.get("min_routing_layer", ""), s.get("max_routing_layer", ""))
 
     def collect_settings_from_ui(self):
         """Gathers current UI inputs into a settings dictionary."""
@@ -1634,6 +1679,10 @@ class OpenROADViewerWidget(QWidget):
             s["macro_placement_tcl"] = self.macro_tcl_edit.text().strip()
         if hasattr(self, 'io_tcl_edit'):
             s["io_constraints_tcl"] = self.io_tcl_edit.text().strip()
+        if hasattr(self, 'min_layer_combo'):
+            s["min_routing_layer"] = self.min_layer_combo.currentData() or ""
+        if hasattr(self, 'max_layer_combo'):
+            s["max_routing_layer"] = self.max_layer_combo.currentData() or ""
         return s
 
     def save_settings(self):
@@ -2027,6 +2076,30 @@ class OpenROADViewerWidget(QWidget):
         c_files_row.addWidget(self.btn_clear_io_tcl)
 
         accordion_layout.addLayout(c_files_row)
+
+        # Accordion Line 3: Signal Routing Layer Range
+        c_route_row = QHBoxLayout()
+        c_route_row.setSpacing(8)
+
+        c_route_row.addWidget(QLabel("Min Routing Layer:"))
+        self.min_layer_combo = QComboBox()
+        self.min_layer_combo.setMinimumWidth(110)
+        self.min_layer_combo.setToolTip("Lowest metal layer used for signal and clock wires.")
+        c_route_row.addWidget(self.min_layer_combo)
+
+        c_route_row.addWidget(QLabel("Max Routing Layer:"))
+        self.max_layer_combo = QComboBox()
+        self.max_layer_combo.setMinimumWidth(110)
+        self.max_layer_combo.setToolTip(
+            "Highest metal layer used for signal and clock wires.\n"
+            "Lower it to keep top metal free, e.g. for a shuttle or a parent SoC.\n"
+            "The power grid still uses its own layers."
+        )
+        c_route_row.addWidget(self.max_layer_combo)
+        c_route_row.addStretch()
+        accordion_layout.addLayout(c_route_row)
+        self.update_routing_layer_choices()
+
         constraints_layout.addWidget(self.constraints_accordion_container)
         self.constraints_accordion_container.setVisible(False)  # Collapsed by default
 
@@ -2595,6 +2668,8 @@ class OpenROADViewerWidget(QWidget):
         self.pdk_combo.setEnabled(enabled)
         self.input_combo.setEnabled(enabled)
         self.top_mod_combo.setEnabled(enabled)
+        self.min_layer_combo.setEnabled(enabled)
+        self.max_layer_combo.setEnabled(enabled)
 
     def refresh_metrics_and_views(self):
         plat = self.current_platform()
@@ -2942,7 +3017,10 @@ class OpenROADViewerWidget(QWidget):
                 macro_halo=halo_text,
                 sdc_file=sdc_text,
                 macro_placement_tcl=macro_tcl_text,
-                io_constraints_tcl=io_tcl_text
+                io_constraints_tcl=io_tcl_text,
+                platform=self.current_platform(),
+                min_routing_layer=self.min_layer_combo.currentData() if hasattr(self, 'min_layer_combo') else "",
+                max_routing_layer=self.max_layer_combo.currentData() if hasattr(self, 'max_layer_combo') else ""
             )
             if not is_valid:
                 _dlg_call("critical", 
@@ -2962,6 +3040,8 @@ class OpenROADViewerWidget(QWidget):
                     "sdc_file": getattr(self, "sdc_edit", None),
                     "macro_placement_tcl": getattr(self, "macro_tcl_edit", None),
                     "io_constraints_tcl": getattr(self, "io_tcl_edit", None),
+                    "min_routing_layer": getattr(self, "min_layer_combo", None),
+                    "max_routing_layer": getattr(self, "max_layer_combo", None),
                 }
                 w = field_map.get(err_field)
                 if w and hasattr(w, "setFocus"):
@@ -3069,7 +3149,9 @@ class OpenROADViewerWidget(QWidget):
                 macro_halo=sanitized.get("macro_halo"),
                 sdc_file=sanitized.get("sdc_file"),
                 macro_placement_tcl=sanitized.get("macro_placement_tcl"),
-                io_constraints_tcl=sanitized.get("io_constraints_tcl")
+                io_constraints_tcl=sanitized.get("io_constraints_tcl"),
+                min_routing_layer=sanitized.get("min_routing_layer"),
+                max_routing_layer=sanitized.get("max_routing_layer")
             )
             self.worker.log_line.connect(self.append_log)
             self.worker.status_update.connect(self.update_status)
