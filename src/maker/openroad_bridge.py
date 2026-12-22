@@ -186,6 +186,60 @@ def resolve_routing_layers(platform, min_layer=None, max_layer=None):
     return result
 
 
+# Variables that the extra ORFS settings may not set, with the panel field to use
+# instead. None marks a value that eSim manages itself.
+RESERVED_CONFIG_VARIABLES = {
+    "DESIGN_NAME": "Top Module", "PLATFORM": "Target PDK", "SDC_FILE": "SDC",
+    "CORE_UTILIZATION": "Density", "CORE_ASPECT_RATIO": "Aspect Ratio", "CORE_MARGIN": "Margin",
+    "DIE_AREA": "Die Area", "CORE_AREA": "Core Area", "MACRO_PLACE_HALO": "Macro Halo",
+    "MACRO_PLACEMENT_TCL": "Macro TCL", "IO_CONSTRAINTS": "IO TCL",
+    "MIN_ROUTING_LAYER": "Min Routing Layer", "MAX_ROUTING_LAYER": "Max Routing Layer",
+    "DESIGN_NICKNAME": None, "DESIGN_CONFIG": None, "FLOW_VARIANT": None,
+    "VERILOG_FILES": None, "VERILOG_INCLUDE_DIRS": None, "SYNTH_BLACKBOXES": None,
+    "ADDITIONAL_LEFS": None, "ADDITIONAL_LIBS": None, "ADDITIONAL_GDS": None,
+    "PATH": None, "SHELL": None, "MAKEFLAGS": None, "MAKEFILES": None,
+}
+
+
+def parse_extra_config(text):
+    """
+    Parse the extra ORFS settings, one "NAME = value" per line.
+
+    Blank lines, "#" comments and a leading "export" are accepted. The values end up
+    in a makefile, so shell and make functions are refused; $(NAME) references are fine.
+
+    Returns a dict of variable name to value. Raises ValueError naming the bad line.
+    """
+    settings = {}
+    for number, raw in enumerate(str(text or "").splitlines(), start=1):
+        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"(?:export\s+)?([A-Z][A-Z0-9_]*)\s*[:?]?=\s*(.*)", line)
+        if not match:
+            raise ValueError(f"Line {number}: '{line}' is not in the form NAME = value.")
+        name, value = match.groups()
+        if name in RESERVED_CONFIG_VARIABLES or re.search(r"_(HOME|DIR|EXE|CMD)$", name):
+            field = RESERVED_CONFIG_VARIABLES.get(name)
+            hint = f"Use the '{field}' field instead." if field else "It is managed by eSim."
+            raise ValueError(f"Line {number}: {name} cannot be set here. {hint}")
+        if name in settings:
+            raise ValueError(f"Line {number}: {name} is set more than once.")
+        if not value:
+            raise ValueError(f"Line {number}: {name} has no value.")
+        if re.search(r"[;&|<>`\\#]", value) or "$" in re.sub(r"\$(\([A-Z][A-Z0-9_]*\)|\{[A-Z][A-Z0-9_]*\})", "", value):
+            raise ValueError(f"Line {number}: {name} has a character or make function that is not allowed.")
+        settings[name] = value
+    return settings
+
+
+def check_routing_conflict(routing_layers, extra_settings):
+    """Raise ValueError if the extra settings would undo a chosen routing layer range."""
+    for var in ("MIN_CLK_ROUTING_LAYER", "IO_PLACER_H", "IO_PLACER_V"):
+        if routing_layers and var in extra_settings:
+            raise ValueError(f"{var} cannot be combined with the Min/Max Routing Layer fields.")
+
+
 def parse_clock_ports(text):
     """
     Split a clock port entry such as "wr_clk, rd_clk" into port names.
@@ -1810,6 +1864,20 @@ class OpenROADBridge:
         except Exception:
             return False
 
+    def known_flow_variables(self, platform):
+        """Return the variable names ORFS documents or the platform sets, empty if unavailable."""
+        flow = "/OpenROAD-flow-scripts/flow"
+        try:
+            res = subprocess.run(
+                ["docker", "exec", self.container_name, "grep", "-ohE",
+                 "^[A-Z][A-Z0-9_]*:|^export +[A-Z][A-Z0-9_]*",
+                 f"{flow}/scripts/variables.yaml", f"{flow}/platforms/{platform}/config.mk"],
+                capture_output=True, text=True, check=False, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return set(re.findall(r"[A-Z][A-Z0-9_]*", res.stdout)) if res.returncode == 0 else set()
+
     @staticmethod
     def is_large_circuit(project_name, top_mod_name=None, v_files=None, combined_code="", in_path=None):
         """
@@ -2055,7 +2123,8 @@ class OpenROADBridge:
                        macro_dir=None, macro_halo=None, sdc_file=None, macro_placement_tcl=None,
                        synth_hierarchical=None, sizing_mode=None, core_aspect_ratio=None,
                        die_area=None, core_area=None, core_margin=None, io_constraints_tcl=None,
-                       min_routing_layer=None, max_routing_layer=None, clock_port=None, **kwargs):
+                       min_routing_layer=None, max_routing_layer=None, clock_port=None,
+                       extra_config=None, **kwargs):
         """
         Prepares design directory in designs/<platform>/<project_name> with config.mk,
         SDC timing constraints, and Verilog sources.
@@ -2073,6 +2142,8 @@ class OpenROADBridge:
         core_margin = core_margin or kwargs.get('core_margin') or kwargs.get('margin')
         io_constraints_tcl = io_constraints_tcl or kwargs.get('io_constraints')
         routing_layers = resolve_routing_layers(plat, min_routing_layer, max_routing_layer)
+        extra_settings = parse_extra_config(extra_config)
+        check_routing_conflict(routing_layers, extra_settings)
         chosen_clocks = parse_clock_ports(clock_port)
         if chosen_clocks and sdc_file:
             raise ValueError("Set either a clock port or a custom SDC file, not both.")
@@ -2821,6 +2892,21 @@ class OpenROADBridge:
             if plat == "ihp-sg13g2":
                 config_lines.append("export CORE_MARGIN     = 25.0")
                 config_lines.append(f"export ABC_CLOCK_PERIOD_IN_PS = {int(clk_val * 1000)}")
+
+        if extra_settings:
+            config_lines.append("")
+            config_lines.append("# Extra settings from the constraints panel")
+            for var, value in extra_settings.items():
+                config_lines.append(f"export override {var} = {value}")
+            self.emit_log(f"Extra ORFS settings applied: {', '.join(extra_settings)}.", level="INFO", callback=log_callback)
+            known = self.known_flow_variables(plat)
+            unknown = [var for var in extra_settings if known and var not in known]
+            if unknown:
+                self.emit_log(
+                    f"Not a known ORFS variable, check the spelling: {', '.join(unknown)}.",
+                    level="WARN",
+                    callback=log_callback
+                )
 
         config_lines.append("")
         custom_cfg = kwargs.get('custom_config_mk') or kwargs.get('config_mk')

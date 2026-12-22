@@ -11,7 +11,7 @@ for _p in (str(MAKER_DIR.parent), str(MAKER_DIR)):
 
 from openroad_bridge import (  # noqa: E402
     OpenROADBridge, ROUTING_LAYER_SPECS, get_routing_layers, list_input_ports,
-    parse_clock_ports, resolve_routing_layers
+    parse_clock_ports, parse_extra_config, resolve_routing_layers
 )
 
 
@@ -176,6 +176,13 @@ def test_losing_divided_clocks_is_reported(prepare):
     assert any("divided clocks" in line for line in log)
 
 
+def test_extra_settings_cannot_undo_the_routing_range(prepare):
+    assert "override IO_PLACER_H = met3" in prepare("sky130hd", extra_config="IO_PLACER_H = met3")
+    for top in ("met2", "met3"):
+        with pytest.raises(ValueError, match="IO_PLACER_H cannot be combined"):
+            prepare("sky130hd", max_routing_layer=top, extra_config="IO_PLACER_H = met5")
+
+
 def test_automatic_clock_keeps_the_default_margins(prepare):
     sdc = prepare("sky130hd", "constraint.sdc")
     assert "set_input_delay 0.2000 -clock clk" in sdc
@@ -191,15 +198,44 @@ def test_clock_port_conflicts_are_rejected(prepare):
         prepare("sky130hd", clock_port="clk", sdc_file=str(custom))
 
 
-def test_panel_validation_of_the_clock_port():
+def test_extra_settings_are_parsed_and_written(prepare):
+    text = "# note\n\nCTS_CLUSTER_SIZE = 20  # sinks\nexport GPL_TARGET ?= $(PLACE_DENSITY)\n"
+    assert parse_extra_config(text) == {"CTS_CLUSTER_SIZE": "20", "GPL_TARGET": "$(PLACE_DENSITY)"}
+    config = prepare("sky130hd", extra_config=text)
+    assert "export override CTS_CLUSTER_SIZE = 20\n" in config
+    assert "Extra settings" not in prepare("sky130hd")
+
+
+@pytest.mark.parametrize("line, message", [
+    ("hello", "NAME = value"),
+    ("lower = 1", "NAME = value"),
+    ("include other.mk", "NAME = value"),
+    ("CTS_CLUSTER_SIZE += 2", "NAME = value"),
+    ("CTS_CLUSTER_SIZE =", "no value"),
+    ("A_B = 1\nA_B = 2", "Line 2: A_B is set more than once"),
+    ("DESIGN_NAME = x", "Use the 'Top Module' field"),
+    ("FLOW_VARIANT = x", "managed by eSim"),
+    ("RESULTS_DIR = /tmp", "managed by eSim"),
+    ("A_B = $(shell ls)", "not allowed"),
+    ("A_B = $$HOME", "not allowed"),
+    ("A_B = 1; ls", "not allowed"),
+    ("A_B = 1 \\", "not allowed"),
+])
+def test_unsafe_or_wrong_extra_settings_are_rejected(line, message):
+    with pytest.raises(ValueError, match=message):
+        parse_extra_config(line)
+
+
+def test_panel_validation_of_clock_and_extra_settings():
     pytest.importorskip("PyQt6.QtWidgets")
     from OpenROADViewerDialog import validate_constraints
     base = dict(sizing_mode="auto", clk_period="10", core_utilization="45", platform="sky130hd")
 
-    ok, _, _, values = validate_constraints(**base, clock_port="a,b")
-    assert ok and values["clock_port"] == "a, b"
+    ok, _, _, values = validate_constraints(**base, clock_port="a,b", extra_config="A_B = 1")
+    assert ok and values["clock_port"] == "a, b" and values["extra_config"] == "A_B = 1"
     assert validate_constraints(**base, clock_port="a[0]")[2] == "clock_port"
     assert validate_constraints(**base, clock_port="a", sdc_file=__file__)[2] == "clock_port"
+    assert validate_constraints(**base, extra_config="bad")[2] == "extra_config"
 
 
 def test_worker_shows_the_preparation_messages(tmp_path):

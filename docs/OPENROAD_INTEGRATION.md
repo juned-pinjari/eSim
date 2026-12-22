@@ -265,7 +265,7 @@ The eSim user interface has been completely redesigned from a cramped single-win
 ### 6.1 Tab 1: Flow Setup & Execution
 - **Top Control Strip**: High-level project metadata, target PDK selection, input file dropdown, top module selector, clock period, and utilization.
 - **Intelligent Gatekeeper Status Badge**: Surfaces real-time inspection feedback (e.g. amber badge for hard macro detection).
-- **Collapsible Advanced Constraints Accordion**: Keeps the GUI clean and accessible for beginners while providing one-click expansion for professional ASIC parameters (Aspect Ratio, Core Margin, Die Area, Core Area, SDC File, Macro TCL, IO TCL, Min/Max Routing Layer, Clock Port).
+- **Collapsible Advanced Constraints Accordion**: Keeps the GUI clean and accessible for beginners while providing one-click expansion for professional ASIC parameters (Aspect Ratio, Core Margin, Die Area, Core Area, SDC File, Macro TCL, IO TCL, Min/Max Routing Layer, Clock Port, Extra ORFS Settings).
 - **Granular Stage Execution Buttons**: Allows stepping through stages individually (`1. Synth`, `2. Floorplan`, `3. Place`, `4. CTS`, `5. Route`, `6. Finish`) or executing end-to-end with `Run All Stages`.
 - **Integrated Flow Console**: Live, real-time Docker container log streaming with timestamped formatting and quick-action `Copy Log` and `Clear Log` buttons.
 
