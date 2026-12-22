@@ -186,6 +186,48 @@ def resolve_routing_layers(platform, min_layer=None, max_layer=None):
     return result
 
 
+def parse_clock_ports(text):
+    """
+    Split a clock port entry such as "wr_clk, rd_clk" into port names.
+
+    Raises ValueError for anything but letters, digits and underscores, because the
+    names are written into the SDC file, where "$" would start a Tcl variable.
+    """
+    names = []
+    for name in str(text or "").replace(",", " ").split():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"'{name}' is not a valid clock port name. Use letters, digits and underscores.")
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def list_input_ports(verilog_files, module):
+    """
+    Return the scalar input port names of a module, searching the given files.
+    Returns None when the module is not found in them.
+    """
+    if not hdl_ports or not module:
+        return None
+    pattern = re.compile(rf"\bmodule\s+{re.escape(module)}(?![\w$]).*?\bendmodule\b", re.DOTALL)
+    for path in verilog_files:
+        try:
+            code = Path(path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        # Strings go too, because one can contain "//".
+        code = re.sub(r'"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*', " ", code, flags=re.DOTALL)
+        # Parse only this module: parsing a whole generated SoC file takes many seconds.
+        # extract_ports() is not used because it misses ports on the "module" line.
+        match = pattern.search(code)
+        if match:
+            text = re.sub(r"(?m)^[ \t]*`\w+.*$", "", match.group(0))
+            text = re.sub(r"=[^=,;()]*(?=[,)])", "", text)  # a default value would read as the name
+            return [name for mode, name, width in hdl_ports._ports_regex(text, module)
+                    if mode == "input" and not width]
+    return None
+
+
 def diagnose_stage_failure(log_text: str, stage_name: str = "flow") -> dict:
     """
     Analyzes OpenROAD / Yosys execution logs using pattern-matching heuristics
@@ -2013,7 +2055,7 @@ class OpenROADBridge:
                        macro_dir=None, macro_halo=None, sdc_file=None, macro_placement_tcl=None,
                        synth_hierarchical=None, sizing_mode=None, core_aspect_ratio=None,
                        die_area=None, core_area=None, core_margin=None, io_constraints_tcl=None,
-                       min_routing_layer=None, max_routing_layer=None, **kwargs):
+                       min_routing_layer=None, max_routing_layer=None, clock_port=None, **kwargs):
         """
         Prepares design directory in designs/<platform>/<project_name> with config.mk,
         SDC timing constraints, and Verilog sources.
@@ -2031,6 +2073,9 @@ class OpenROADBridge:
         core_margin = core_margin or kwargs.get('core_margin') or kwargs.get('margin')
         io_constraints_tcl = io_constraints_tcl or kwargs.get('io_constraints')
         routing_layers = resolve_routing_layers(plat, min_routing_layer, max_routing_layer)
+        chosen_clocks = parse_clock_ports(clock_port)
+        if chosen_clocks and sdc_file:
+            raise ValueError("Set either a clock port or a custom SDC file, not both.")
 
         all_v_files = []
         use_hierarchical = False
@@ -2353,6 +2398,22 @@ class OpenROADBridge:
                 resolved_top = top_module_override or project_name
 
         top_mod_name = resolved_top
+
+        if chosen_clocks:
+            available = list_input_ports(all_v_files or [v_path], top_mod_name)
+            if available is None:
+                self.emit_log(
+                    f"Could not read the ports of '{top_mod_name}', so the clock port was not checked.",
+                    level="WARN",
+                    callback=log_callback
+                )
+            else:
+                missing = [name for name in chosen_clocks if name not in available]
+                if missing:
+                    raise ValueError(
+                        f"Clock port '{missing[0]}' is not an input of module '{top_mod_name}'. "
+                        f"Available inputs: {', '.join(available) or 'none'}."
+                    )
 
         # Re-detect clock port for the resolved top module
         has_clk, clk_name = self.detect_clock_port(v_path, top_mod_name=top_mod_name)
@@ -2790,6 +2851,22 @@ class OpenROADBridge:
         elif self.is_valid_sdc_file(in_path.parent / "constraint.sdc"):
             generated_sdc = in_path.parent / "constraint.sdc"
 
+        if chosen_clocks:
+            self.emit_log(
+                f"Using clock port {', '.join(chosen_clocks)} at {clk_val:g} ns. "
+                "The project or converter SDC is not used.",
+                level="INFO",
+                callback=log_callback
+            )
+            if generated_sdc and "create_generated_clock" in Path(generated_sdc).read_text(encoding="utf-8", errors="ignore"):
+                self.emit_log(
+                    f"{Path(generated_sdc).name} defines divided clocks, which are lost with a chosen clock port. "
+                    "Logic on those clocks will not be timed. Set Clock Port to Auto to keep them.",
+                    level="WARN",
+                    callback=log_callback
+                )
+            generated_sdc = None
+
         dest_sdc = target_dir / "constraint.sdc"
         if generated_sdc and self.is_valid_sdc_file(generated_sdc):
             try:
@@ -2814,7 +2891,7 @@ class OpenROADBridge:
             except Exception:
                 pass
         else:
-            detected_clks = self.detect_clock_ports(v_path, top_mod_name=top_mod_name)
+            detected_clks = chosen_clocks or self.detect_clock_ports(v_path, top_mod_name=top_mod_name)
             if not detected_clks:
                 for vf in all_v_files:
                     detected_clks = self.detect_clock_ports(vf, top_mod_name=top_mod_name)
@@ -2827,19 +2904,39 @@ class OpenROADBridge:
             ]
             if detected_clks:
                 primary_clk = detected_clks[0]
+                # For chosen clocks, use 20% of the period as I/O delay, like the netlist
+                # converter, and apply the uncertainty to setup only. On fast PDKs 0.25 ns is
+                # more than a short register path, so as a hold margin it makes OpenROAD insert
+                # hold buffers until it reaches its limit (RSZ-0060).
+                io_delay = clk_val * 0.2 if chosen_clocks else 0.2
+                setup_only = "-setup " if chosen_clocks else ""
                 for clk_id in detected_clks:
                     sdc_lines.extend([
                         f"create_clock -name {clk_id} -period {clk_val:.4f} [get_ports {clk_id}]",
-                        f"set_clock_uncertainty 0.250 [get_clocks {clk_id}]",
+                        f"set_clock_uncertainty {setup_only}0.250 [get_clocks {clk_id}]",
                     ])
+                if len(chosen_clocks) > 1:
+                    groups = " ".join(f"-group [get_clocks {name}]" for name in chosen_clocks)
+                    sdc_lines.append(f"set_clock_groups -asynchronous {groups}")
+                    self.emit_log(
+                        "The chosen clocks are treated as unrelated: paths between them are not timed.",
+                        level="INFO",
+                        callback=log_callback
+                    )
+                # The panel does not say which pins belong to which clock, so with several
+                # chosen clocks the pins are timed against each of them.
+                io_clocks = chosen_clocks or [primary_clk]
+                add_delay = [""] + [" -add_delay"] * (len(io_clocks) - 1)
                 sdc_lines.extend([
                     "set non_clock_inputs [all_inputs -no_clocks]",
                     'if {$non_clock_inputs ne ""} {',
-                    f'    set_input_delay 0.2000 -clock {primary_clk} $non_clock_inputs',
+                    *(f'    set_input_delay {io_delay:.4f} -clock {name}{add} $non_clock_inputs'
+                      for name, add in zip(io_clocks, add_delay)),
                     '}',
                     'set all_outs [all_outputs]',
                     'if {$all_outs ne ""} {',
-                    f'    set_output_delay 0.2000 -clock {primary_clk} $all_outs',
+                    *(f'    set_output_delay {io_delay:.4f} -clock {name}{add} $all_outs'
+                      for name, add in zip(io_clocks, add_delay)),
                     '}'
                 ])
                 has_clk = True

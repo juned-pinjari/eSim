@@ -10,29 +10,31 @@ for _p in (str(MAKER_DIR.parent), str(MAKER_DIR)):
         sys.path.insert(0, _p)
 
 from openroad_bridge import (  # noqa: E402
-    OpenROADBridge, ROUTING_LAYER_SPECS, get_routing_layers, resolve_routing_layers
+    OpenROADBridge, ROUTING_LAYER_SPECS, get_routing_layers, list_input_ports,
+    parse_clock_ports, resolve_routing_layers
 )
 
 
 @pytest.fixture
 def prepare(tmp_path):
-    """Returns a function that prepares a small clocked design and reads its config.mk."""
+    """Returns a function that prepares a small clocked design and reads a generated file."""
     project = tmp_path / "demo"
     project.mkdir()
     source = project / "demo.v"
     source.write_text(
-        "module demo (input clk, input d, output reg q);\n"
-        "  always @(posedge clk) q <= d;\n"
+        "module demo (input clk, strobe, input [1:0] bus, input d, output reg q);\n"
+        "  always @(posedge clk) q <= d ^ strobe ^ bus[0];\n"
         "endmodule\n"
     )
     bridge = OpenROADBridge(workspace_root=tmp_path / "workspace")
 
-    def run(platform, **kwargs):
+    def run(platform, name="config.mk", **kwargs):
         target, _, _ = bridge.prepare_design(
             "demo", str(source), platform=platform, project_dir=str(project), **kwargs
         )
-        return (target / "config.mk").read_text(encoding="utf-8")
+        return (target / name).read_text(encoding="utf-8")
 
+    run.project = project
     return run
 
 
@@ -108,3 +110,109 @@ def test_panel_validation_reports_the_field():
     ok, message, field, _ = validate_constraints(
         **base, min_routing_layer="met4", max_routing_layer="met2")
     assert not ok and field == "max_routing_layer" and "too small" in message
+
+
+def test_input_ports_include_the_module_line_and_skip_buses(tmp_path):
+    source = tmp_path / "top.v"
+    source.write_text(
+        "module other (input x); endmodule\n"
+        "module top (input clk, reset, // input fake\n"
+        "`ifdef USE_POWER_PINS\n  input VPWR,\n`endif\n"
+        "  input [7:0] data, output q);\nendmodule\n"
+    )
+    assert list_input_ports([tmp_path / "missing.v", source], "top") == ["clk", "reset", "VPWR"]
+    assert list_input_ports([source], "absent") is None
+
+
+def test_input_ports_cope_with_unusual_headers(tmp_path):
+    source = tmp_path / "top.v"
+    source.write_text(
+        "module top$aux (input other); endmodule\n"
+        "module top #(parameter W = 2, parameter T = \"//\") "
+        "(input/* no space */clk, input en = 1'b 0, input st = INIT, input [W-1:0] d); endmodule\n"
+        "module empty (output q); endmodule\n"
+    )
+    assert list_input_ports([source], "top") == ["clk", "en", "st"]
+    assert list_input_ports([source], "empty") == []
+
+
+def test_clock_port_names_are_checked():
+    assert parse_clock_ports("wr_clk, rd_clk wr_clk") == ["wr_clk", "rd_clk"]
+    assert parse_clock_ports(None) == []
+    for bad in ("clk[0]", "clk]; exec ls", "1clk", "$x", "clk$ext"):
+        with pytest.raises(ValueError, match="not a valid clock port"):
+            parse_clock_ports(bad)
+
+
+def test_chosen_clock_replaces_the_project_sdc(prepare):
+    (prepare.project / "constraint.sdc").write_text("create_clock -name old -period 3.0 [get_ports clk]\n")
+    assert "-name old" in prepare("sky130hd", "constraint.sdc")
+
+    sdc = prepare("sky130hd", "constraint.sdc", clock_port="strobe", clk_period=7)
+    assert "create_clock -name strobe -period 7.0000 [get_ports strobe]" in sdc
+    assert "-name old" not in sdc and "get_ports clk]" not in sdc
+    assert "set_input_delay 1.4000 -clock strobe" in sdc and "set_clock_groups" not in sdc
+    assert "set_clock_uncertainty -setup 0.250 [get_clocks strobe]" in sdc
+
+
+def test_several_clocks_get_one_definition_each(prepare):
+    sdc = prepare("sky130hd", "constraint.sdc", clock_port="clk, strobe")
+    assert sdc.count("create_clock") == 2
+    assert "set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks strobe]" in sdc
+    for direction, pins in (("input", "$non_clock_inputs"), ("output", "$all_outs")):
+        assert f"set_{direction}_delay 2.0000 -clock clk {pins}" in sdc
+        assert f"set_{direction}_delay 2.0000 -clock strobe -add_delay {pins}" in sdc
+
+
+def test_losing_divided_clocks_is_reported(prepare):
+    log = []
+    (prepare.project / "constraint.sdc").write_text(
+        "create_clock -name clk -period 8 [get_ports clk]\n"
+        "create_generated_clock -name half -source [get_ports clk] -divide_by 2 [get_pins r/Q]\n"
+    )
+    assert "create_generated_clock" in prepare("sky130hd", "constraint.sdc", log_callback=log.append)
+    assert not any("divided clocks" in line for line in log)
+    assert "create_generated_clock" not in prepare("sky130hd", "constraint.sdc", clock_port="clk", log_callback=log.append)
+    assert any("divided clocks" in line for line in log)
+
+
+def test_automatic_clock_keeps_the_default_margins(prepare):
+    sdc = prepare("sky130hd", "constraint.sdc")
+    assert "set_input_delay 0.2000 -clock clk" in sdc
+    assert "set_clock_uncertainty 0.250 [get_clocks clk]" in sdc
+
+
+def test_clock_port_conflicts_are_rejected(prepare):
+    with pytest.raises(ValueError, match="not an input of module 'demo'"):
+        prepare("sky130hd", clock_port="q")
+    custom = prepare.project / "mine.sdc"
+    custom.write_text("create_clock -name c -period 5 [get_ports clk]\n")
+    with pytest.raises(ValueError, match="not both"):
+        prepare("sky130hd", clock_port="clk", sdc_file=str(custom))
+
+
+def test_panel_validation_of_the_clock_port():
+    pytest.importorskip("PyQt6.QtWidgets")
+    from OpenROADViewerDialog import validate_constraints
+    base = dict(sizing_mode="auto", clk_period="10", core_utilization="45", platform="sky130hd")
+
+    ok, _, _, values = validate_constraints(**base, clock_port="a,b")
+    assert ok and values["clock_port"] == "a, b"
+    assert validate_constraints(**base, clock_port="a[0]")[2] == "clock_port"
+    assert validate_constraints(**base, clock_port="a", sdc_file=__file__)[2] == "clock_port"
+
+
+def test_worker_shows_the_preparation_messages(tmp_path):
+    pytest.importorskip("PyQt6.QtWidgets")
+    from OpenROADViewerDialog import OpenROADWorker
+
+    class Bridge:
+        def prepare_design(self, *_args, log_callback=None, **_kwargs):
+            log_callback("[WARN] from the bridge")
+            raise ValueError("stop here")
+
+    lines = []
+    worker = OpenROADWorker(Bridge(), "demo", "demo.v")
+    worker.log_line.connect(lines.append)
+    worker.run()
+    assert "[WARN] from the bridge" in lines

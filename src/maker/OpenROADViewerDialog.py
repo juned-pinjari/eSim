@@ -76,19 +76,19 @@ except ImportError:
 try:
     from maker.openroad_bridge import (
         OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
-        get_routing_layers, resolve_routing_layers
+        get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports
     )
 except ImportError:
     try:
         from openroad_bridge import (
             OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
-            get_routing_layers, resolve_routing_layers
+            get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports
         )
     except ImportError:
         try:
             from eSim_OpenROAD_Integration.openroad_bridge import (
                 OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
-                get_routing_layers, resolve_routing_layers
+                get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports
             )
         except ImportError:
             OpenROADBridge = None
@@ -97,6 +97,8 @@ except ImportError:
             top_module_name_compat = None
             get_routing_layers = None
             resolve_routing_layers = None
+            parse_clock_ports = None
+            list_input_ports = None
 
 
 
@@ -142,20 +144,22 @@ DEFAULT_OPENROAD_SETTINGS = {
     "io_constraints_tcl": "",
     "min_routing_layer": "",
     "max_routing_layer": "",
+    "clock_port": "",
 }
 
 # Physical layout and custom constraint paths that must NEVER leak across projects via global QSettings
 PROJECT_SPECIFIC_KEYS = {
     "sizing_mode", "die_area", "core_area", "macro_halo",
     "sdc_file", "macro_placement_tcl", "io_constraints_tcl",
-    "min_routing_layer", "max_routing_layer"
+    "min_routing_layer", "max_routing_layer", "clock_port"
 }
 
 
 def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_aspect_ratio=None,
                          core_margin=None, die_area=None, core_area=None, macro_halo=None,
                          sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None,
-                         platform=None, min_routing_layer=None, max_routing_layer=None):
+                         platform=None, min_routing_layer=None, max_routing_layer=None,
+                         clock_port=None):
     """
     Pure stateless validation helper for physical floorplanning and timing constraints.
     Returns:
@@ -175,6 +179,7 @@ def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_as
         "io_constraints_tcl": None,
         "min_routing_layer": None,
         "max_routing_layer": None,
+        "clock_port": None,
     }
 
     # 1. Sizing mode validation
@@ -351,6 +356,20 @@ def validate_constraints(sizing_mode, clk_period, core_utilization=None, core_as
             return False, str(e), "max_routing_layer" if max_layer else "min_routing_layer", {}
     sanitized["min_routing_layer"] = min_layer or None
     sanitized["max_routing_layer"] = max_layer or None
+
+    # 8. Clock port (optional)
+    clock_text = str(clock_port or "").strip()
+    if clock_text and parse_clock_ports is not None:
+        try:
+            clock_text = ", ".join(parse_clock_ports(clock_text))
+        except ValueError as e:
+            return False, str(e), "clock_port", {}
+        if sanitized["sdc_file"]:
+            return False, (
+                "Set either a clock port or a custom SDC file, not both. "
+                "The SDC file already defines the clock."
+            ), "clock_port", {}
+    sanitized["clock_port"] = clock_text or None
 
     return True, "", "", sanitized
 
@@ -533,7 +552,7 @@ class OpenROADWorker(QThread):
                  top_module_override=None, sizing_mode="auto", core_aspect_ratio=None,
                  die_area=None, core_area=None, core_margin=None, macro_halo=None,
                  sdc_file=None, macro_placement_tcl=None, io_constraints_tcl=None,
-                 min_routing_layer=None, max_routing_layer=None, **kwargs):
+                 min_routing_layer=None, max_routing_layer=None, clock_port=None, **kwargs):
         super().__init__()
         self.bridge = bridge
         self.project_name = project_name
@@ -556,6 +575,7 @@ class OpenROADWorker(QThread):
         self.io_constraints_tcl = io_constraints_tcl
         self.min_routing_layer = min_routing_layer
         self.max_routing_layer = max_routing_layer
+        self.clock_port = clock_port
 
     def run(self):
         try:
@@ -580,7 +600,9 @@ class OpenROADWorker(QThread):
                 macro_placement_tcl=self.macro_placement_tcl,
                 io_constraints_tcl=self.io_constraints_tcl,
                 min_routing_layer=self.min_routing_layer,
-                max_routing_layer=self.max_routing_layer
+                max_routing_layer=self.max_routing_layer,
+                clock_port=self.clock_port,
+                log_callback=self.log_line.emit
             )
             clk_status = "Sequential (Clock port detected)" if has_clk else "Combinational (Virtual clock)"
             self.log_line.emit(f"[INFO] Circuit architecture: {clk_status} | Top module: {top_mod}\n")
@@ -1105,7 +1127,7 @@ class OpenROADViewerWidget(QWidget):
             for cb in self.view_combos:
                 cb.setStyleSheet(input_css)
 
-        for combo_name in ('pdk_combo', 'input_combo', 'top_mod_combo', 'combo_log_filter', 'layout_view_combo', 'cts_view_combo', 'diag_view_combo', 'min_layer_combo', 'max_layer_combo'):
+        for combo_name in ('pdk_combo', 'input_combo', 'top_mod_combo', 'combo_log_filter', 'layout_view_combo', 'cts_view_combo', 'diag_view_combo', 'min_layer_combo', 'max_layer_combo', 'clock_port_combo'):
             if hasattr(self, combo_name):
                 getattr(self, combo_name).setStyleSheet(input_css)
 
@@ -1401,6 +1423,47 @@ class OpenROADViewerWidget(QWidget):
                 combo.addItem(layer, layer)
             combo.setCurrentIndex(layers.index(selected) + 1 if selected in layers else 0)
 
+    def selected_clock_port(self):
+        """Returns the clock port typed or picked by the user, or "" for automatic detection."""
+        if not hasattr(self, 'clock_port_combo'):
+            return ""
+        text = self.clock_port_combo.currentText().strip()
+        return "" if text == self.clock_port_combo.itemText(0) else text
+
+    def update_clock_port_choices(self, *_args, selected=None):
+        """
+        Lists the input ports of the selected top module. The first entry keeps the
+        automatic behaviour and says where the clock will come from. The current choice
+        is kept while it still exists in the module.
+        """
+        if not hasattr(self, 'clock_port_combo') or list_input_ports is None:
+            return
+        if selected is None:
+            selected = self.selected_clock_port()
+        input_path = self.input_combo.currentData() or ""
+        top = self.top_mod_combo.currentText().strip()
+        folder = Path(input_path).parent if input_path else None
+        files = [Path(input_path)] + [Path(f) for f in self.bridge.detect_project_inputs(self.project_dir or folder)] if folder else []
+        files = [f for f in files if f.suffix in (".v", ".sv")]
+        ports = list_input_ports(files, top) or []
+
+        if input_path and not input_path.endswith((".v", ".sv")):
+            source = "from netlist"
+        elif folder and any(
+            self.bridge.is_valid_sdc_file(folder / name) for name in (f"{self.project_name}.sdc", "constraint.sdc")
+        ):
+            source = "from project SDC"
+        else:
+            clocks = [p for p in ports if re.search(r"clk|clock", p, re.IGNORECASE) and not self.bridge.is_reset_port(p)]
+            source = ", ".join(clocks) if clocks else "detected at run"
+
+        self.clock_port_combo.clear()
+        self.clock_port_combo.addItem(f"Auto ({source})")
+        self.clock_port_combo.addItems(ports)
+        self.clock_port_combo.setCurrentIndex(0)
+        if selected and (not ports or all(p in ports for p in selected.replace(",", " ").split())):
+            self.clock_port_combo.setCurrentText(selected)
+
     def toggle_constraints_accordion(self):
         """Toggles the collapsible accordion for advanced Track 1 constraints."""
         if hasattr(self, 'constraints_accordion_container'):
@@ -1648,6 +1711,7 @@ class OpenROADViewerWidget(QWidget):
         target_pdk = s.get("platform", "sky130hd")
         self.set_platform(target_pdk, trigger_save=False)
         self.update_routing_layer_choices(s.get("min_routing_layer", ""), s.get("max_routing_layer", ""))
+        self.update_clock_port_choices(selected=str(s.get("clock_port", "")))
 
     def collect_settings_from_ui(self):
         """Gathers current UI inputs into a settings dictionary."""
@@ -1683,6 +1747,7 @@ class OpenROADViewerWidget(QWidget):
             s["min_routing_layer"] = self.min_layer_combo.currentData() or ""
         if hasattr(self, 'max_layer_combo'):
             s["max_routing_layer"] = self.max_layer_combo.currentData() or ""
+        s["clock_port"] = self.selected_clock_port()
         return s
 
     def save_settings(self):
@@ -2077,7 +2142,7 @@ class OpenROADViewerWidget(QWidget):
 
         accordion_layout.addLayout(c_files_row)
 
-        # Accordion Line 3: Signal Routing Layer Range
+        # Accordion Line 3: Signal Routing Layer Range and Clock Port
         c_route_row = QHBoxLayout()
         c_route_row.setSpacing(8)
 
@@ -2096,8 +2161,27 @@ class OpenROADViewerWidget(QWidget):
             "The power grid still uses its own layers."
         )
         c_route_row.addWidget(self.max_layer_combo)
+
+        c_route_row.addWidget(QLabel("Clock Port:"))
+        self.clock_port_combo = QComboBox()
+        self.clock_port_combo.setEditable(True)
+        self.clock_port_combo.setMinimumWidth(190)
+        self.clock_port_combo.setToolTip(
+            "Input port that carries the clock. Pick or type a name, or several separated by commas.\n"
+            "A port chosen here uses the Clock period above, and replaces the project or converter SDC.\n"
+            "Several clocks are treated as unrelated. Use a custom SDC file if they are not."
+        )
+        self.top_mod_combo.currentIndexChanged.connect(self.update_clock_port_choices)
+        self.top_mod_combo.lineEdit().editingFinished.connect(self.update_clock_port_choices)
+        c_route_row.addWidget(self.clock_port_combo)
+        self.clock_port_hint = QLabel("Pick one, or type several, e.g. wr_clk, rd_clk")
+        self.clock_port_hint.setStyleSheet(
+            "color: #64748b; font-size: 11px; font-style: italic; border: none; background: transparent; padding: 0;"
+        )
+        c_route_row.addWidget(self.clock_port_hint)
         c_route_row.addStretch()
         accordion_layout.addLayout(c_route_row)
+
         self.update_routing_layer_choices()
 
         constraints_layout.addWidget(self.constraints_accordion_container)
@@ -2630,6 +2714,7 @@ class OpenROADViewerWidget(QWidget):
                         self.top_mod_combo.setCurrentIndex(0)
             except Exception:
                 pass
+        self.update_clock_port_choices()
         self.inspect_project_capabilities()
 
     def update_stage_pills(self):
@@ -2670,6 +2755,7 @@ class OpenROADViewerWidget(QWidget):
         self.top_mod_combo.setEnabled(enabled)
         self.min_layer_combo.setEnabled(enabled)
         self.max_layer_combo.setEnabled(enabled)
+        self.clock_port_combo.setEnabled(enabled)
 
     def refresh_metrics_and_views(self):
         plat = self.current_platform()
@@ -3020,7 +3106,8 @@ class OpenROADViewerWidget(QWidget):
                 io_constraints_tcl=io_tcl_text,
                 platform=self.current_platform(),
                 min_routing_layer=self.min_layer_combo.currentData() if hasattr(self, 'min_layer_combo') else "",
-                max_routing_layer=self.max_layer_combo.currentData() if hasattr(self, 'max_layer_combo') else ""
+                max_routing_layer=self.max_layer_combo.currentData() if hasattr(self, 'max_layer_combo') else "",
+                clock_port=self.selected_clock_port()
             )
             if not is_valid:
                 _dlg_call("critical", 
@@ -3042,6 +3129,7 @@ class OpenROADViewerWidget(QWidget):
                     "io_constraints_tcl": getattr(self, "io_tcl_edit", None),
                     "min_routing_layer": getattr(self, "min_layer_combo", None),
                     "max_routing_layer": getattr(self, "max_layer_combo", None),
+                    "clock_port": getattr(self, "clock_port_combo", None),
                 }
                 w = field_map.get(err_field)
                 if w and hasattr(w, "setFocus"):
@@ -3151,7 +3239,8 @@ class OpenROADViewerWidget(QWidget):
                 macro_placement_tcl=sanitized.get("macro_placement_tcl"),
                 io_constraints_tcl=sanitized.get("io_constraints_tcl"),
                 min_routing_layer=sanitized.get("min_routing_layer"),
-                max_routing_layer=sanitized.get("max_routing_layer")
+                max_routing_layer=sanitized.get("max_routing_layer"),
+                clock_port=sanitized.get("clock_port")
             )
             self.worker.log_line.connect(self.append_log)
             self.worker.status_update.connect(self.update_status)
