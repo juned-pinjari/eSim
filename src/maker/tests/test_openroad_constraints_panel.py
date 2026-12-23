@@ -186,7 +186,7 @@ def test_extra_settings_cannot_undo_the_routing_range(prepare):
 def test_automatic_clock_keeps_the_default_margins(prepare):
     sdc = prepare("sky130hd", "constraint.sdc")
     assert "set_input_delay 0.2000 -clock clk" in sdc
-    assert "set_clock_uncertainty 0.250 [get_clocks clk]" in sdc
+    assert "set_clock_uncertainty -setup 0.250 [get_clocks clk]" in sdc
 
 
 def test_clock_port_conflicts_are_rejected(prepare):
@@ -243,6 +243,11 @@ def test_worker_shows_the_preparation_messages(tmp_path):
     from OpenROADViewerDialog import OpenROADWorker
 
     class Bridge:
+        stop_requested = False
+
+        def ensure_container_running(self, **_kwargs):
+            return True
+
         def prepare_design(self, *_args, log_callback=None, **_kwargs):
             log_callback("[WARN] from the bridge")
             raise ValueError("stop here")
@@ -252,3 +257,71 @@ def test_worker_shows_the_preparation_messages(tmp_path):
     worker.log_line.connect(lines.append)
     worker.run()
     assert "[WARN] from the bridge" in lines
+
+
+def test_layout_image_opens_fitted_and_keeps_a_manual_zoom(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    widgets = pytest.importorskip("PyQt6.QtWidgets")
+    from PyQt6.QtGui import QPixmap
+    from OpenROADViewerDialog import MicrographViewer
+
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    picture = QPixmap(3000, 3000)
+    picture.fill()
+    picture.save(str(tmp_path / "chip.png"))
+
+    viewer = MicrographViewer()
+    viewer.load_image(str(tmp_path / "chip.png"))  # loaded before the tab is shown
+    for size in ((900, 600), (500, 400)):
+        viewer.resize(*size)
+        viewer.show()
+        app.processEvents()
+        view, shown = viewer.viewport().size(), viewer.image_label.pixmap().size()
+        assert shown.height() <= view.height() and shown.width() <= view.width()
+        assert shown.height() >= view.height() - 2
+
+    fitted = viewer.zoom_factor
+    viewer.zoom(-0.2)
+    assert viewer.zoom_factor <= fitted + 1e-9
+    viewer.zoom(0.2)
+    zoomed = viewer.zoom_factor
+    viewer.resize(800, 700)
+    app.processEvents()
+    assert viewer.zoom_factor == zoomed
+    viewer.close()
+
+
+@pytest.mark.parametrize("macros", [False, True])
+def test_inputs_are_locked_during_a_run(tmp_path, monkeypatch, macros):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")  # no Docker
+    widgets = pytest.importorskip("PyQt6.QtWidgets")
+    import OpenROADViewerDialog as dialog
+
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    project = tmp_path / "demo"
+    project.mkdir()
+    (project / "demo.v").write_text("module demo(input clk, output reg q); always @(posedge clk) q <= ~q; endmodule\n")
+    window = dialog.OpenROADViewerWidget("demo", str(project))
+    if macros:  # what a design with hard macros does
+        window.radio_mode_fixed.setChecked(True)
+        window.radio_mode_auto.setEnabled(False)
+        window.pdk_combo.setEnabled(False)
+    fields = [
+        window.pdk_combo, window.input_combo, window.top_mod_combo, window.clk_edit, window.density_edit,
+        window.radio_mode_auto, window.radio_mode_fixed, window.aspect_edit, window.margin_edit, window.die_edit,
+        window.core_edit, window.halo_edit, window.sdc_edit, window.btn_browse_sdc, window.btn_clear_sdc,
+        window.macro_tcl_edit, window.btn_browse_macro_tcl, window.btn_clear_macro_tcl, window.io_tcl_edit,
+        window.btn_browse_io_tcl, window.btn_clear_io_tcl, window.min_layer_combo, window.max_layer_combo,
+        window.clock_port_combo, window.extra_config_edit,
+    ]
+    before = [field.isEnabled() for field in fields]
+    window.set_controls_enabled(False)
+    assert not any(field.isEnabled() for field in fields)
+    assert window.btn_stop.isEnabled() and window.btn_constraints_accordion.isEnabled()
+    window.set_controls_enabled(True)
+    assert [field.isEnabled() for field in fields] == before
+    assert window.pdk_combo.isEnabled() != macros
+    window.close()
+    app.processEvents()

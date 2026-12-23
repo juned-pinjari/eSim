@@ -15,8 +15,13 @@ import math
 import inspect
 import gzip
 import hashlib
+import shlex
 import shutil
 import subprocess
+import threading
+import time
+import uuid
+import zlib
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -107,6 +112,9 @@ except ImportError:
 # Signal routing range of each ORFS platform, lowest to highest layer. Adjacent
 # layers route in alternate directions. "clk_min" is the platform's lowest clock
 # layer (None if it has no separate one); "io_h"/"io_v" are its I/O pin layers.
+# Lowest signal routing layer each platform uses by default (from its config.mk)
+PLATFORM_DEFAULT_MIN_LAYER = {"sky130hd": "met1", "nangate45": "metal2", "gf180": "Metal2", "ihp-sg13g2": "Metal2", "asap7": "M2"}
+
 ROUTING_LAYER_SPECS = {
     "sky130hd": {
         "layers": ("met1", "met2", "met3", "met4", "met5"),
@@ -256,9 +264,10 @@ def parse_clock_ports(text):
     return names
 
 
-def list_input_ports(verilog_files, module):
+def list_input_ports(verilog_files, module, buses=False):
     """
     Return the scalar input port names of a module, searching the given files.
+    With buses=True, the names of the vector inputs too.
     Returns None when the module is not found in them.
     """
     if not hdl_ports or not module:
@@ -271,14 +280,17 @@ def list_input_ports(verilog_files, module):
             continue
         # Strings go too, because one can contain "//".
         code = re.sub(r'"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*', " ", code, flags=re.DOTALL)
+        if re.search(r"`define\b[^\n]*\binput\b", code):
+            return None  # ports hidden in macros
         # Parse only this module: parsing a whole generated SoC file takes many seconds.
         # extract_ports() is not used because it misses ports on the "module" line.
         match = pattern.search(code)
         if match:
             text = re.sub(r"(?m)^[ \t]*`\w+.*$", "", match.group(0))
+            text = re.sub(r"\(\*(?!\s*\)).*?\*\)", " ", text, flags=re.DOTALL)  # (* attributes *)
             text = re.sub(r"=[^=,;()]*(?=[,)])", "", text)  # a default value would read as the name
             return [name for mode, name, width in hdl_ports._ports_regex(text, module)
-                    if mode == "input" and not width]
+                    if mode == "input" and (buses or re.sub(r"\s", "", width or "") in ("", "[0:0]"))]
     return None
 
 
@@ -404,8 +416,8 @@ def diagnose_stage_failure(log_text: str, stage_name: str = "flow") -> dict:
         }
 
     # Heuristic 5: Global routing overflow / congestion (GRT)
-    if any(k in log_text for k in ("GRT-0117", "GRT-0118", "GRT-0043")) or re.search(r"routing congestion overflow|unresolved congestion", log_text, re.IGNORECASE):
-        match_line = next((l for l in lines if any(k in l for k in ("GRT-0117", "GRT-0118", "congestion"))), "")
+    if any(k in log_text for k in ("GRT-0116", "GRT-0117", "GRT-0118", "GRT-0043")) or re.search(r"routing congestion overflow|unresolved congestion", log_text, re.IGNORECASE):
+        match_line = next((l for l in lines if re.search(r"GRT-011[678]|unresolved congestion|congestion overflow", l)), "")
         return {
             "has_diagnostic": True,
             "error_tag": "GRT-OVERFLOW",
@@ -414,9 +426,10 @@ def diagnose_stage_failure(log_text: str, stage_name: str = "flow") -> dict:
             "problem": "The FastRoute detailed router encountered routing channel saturation. The design requires more routing tracks than available in the metal layers.",
             "root_cause": match_line.strip() or "Routing demand exceeds available metal track supply.",
             "action": (
-                "1. Increase core area boundaries to reduce wire packing density.\n"
-                "2. Decrease core utilization percentage.\n"
-                "3. If the design has wide external buses (e.g. 128-bit/256-bit), add IO pin spacing constraints."
+                "1. Clear Min/Max Routing Layer if they are set, so that the router can use all layers.\n"
+                "2. Increase core area boundaries to reduce wire packing density.\n"
+                "3. Decrease core utilization percentage.\n"
+                "4. If the design has wide external buses (e.g. 128-bit/256-bit), add IO pin spacing constraints."
             ),
             "snippet": match_line.strip()
         }
@@ -592,9 +605,67 @@ def sanitize_id(name, is_module=False):
     s = re.sub(r'_+', '_', s).strip('_')
     if not s:
         s = 'net'
+    if not name.isascii():
+        # The letters are lost above, so keep different names apart with a checksum
+        s = f"{s}_{zlib.crc32(name.strip().encode('utf-8')):08x}"
     if s[0].isdigit():
         s = ('mod_' if is_module else 'net_') + s
     return s
+
+
+def is_unchanged_conversion(path):
+    """True for a file the netlist converter wrote and nobody has edited since."""
+    try:
+        first, _, rest = Path(path).read_bytes().partition(b"\n")
+    except OSError:
+        return False
+    return first.endswith(b" eSim Netlist-to-RTL SHA256: " + hashlib.sha256(rest).hexdigest().encode())
+
+
+OLD_SDC_TITLE = "# Auto-generated by eSim Netlist-to-RTL converter"
+
+
+def is_old_conversion(path):
+    """True for an SDC file from a converter version without checksums, if it has no commands of
+    the user. Other clock periods or delays in it do not count, the Clock field sets those."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    commands = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    made = re.compile(
+        r"create_clock .*-name (core_clk|virtual_clk) -period [\d.]+"
+        r"|create_generated_clock -name gen_clk_\w+ -source \[get_ports \S+\] -divide_by \d+ (\[get_nets \S+\]|\$clock_pins)"
+        r"|set clock_(cells \[get_cells -quiet \{\S+\}\]|pins \{\}|pins \[get_pins -of_objects \$clock_cells -filter direction==output\])"
+        r"|if \{\[llength \$clock_(cells|pins)\] > 0\} \{|\} else \{|\}"
+        r"|puts \"Warning: no driver found for the derived clock on \S+; its logic is not timed\.\""
+        r"|set_(in|out)put_delay [\d.]+ -clock (core_clk|virtual_clk) \[get_ports \{[^}]*\}\]")
+    return "SHA256" not in text and OLD_SDC_TITLE in text and all(made.fullmatch(ln.strip()) for ln in commands)
+
+
+def set_sdc_period(text, period_ns):
+    """Give every clock of a converted SDC file this period, with I/O delays of 20% like the converter."""
+    text = re.sub(r"(?m)^(create_clock\b.* -period )\S+", rf"\g<1>{period_ns:g}", text)
+    return re.sub(r"(?m)^(set_(?:in|out)put_delay )\S+", rf"\g<1>{period_ns * 0.2:g}", text)
+
+
+def drop_converted_duplicates(files, selected):
+    """Leave out a converted netlist whose modules are also in the user's own file, or the other way
+    round if the converted file is the selected one. Synthesis stops at a module defined twice."""
+    info = {}
+    for f in files:
+        try:
+            code = Path(f).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            code = ""
+        info[f] = (code.startswith("// eSim Netlist-to-RTL SHA256: "),
+                   set(re.findall(r"\bmodule\s+([\w$]+)", strip_verilog_comments(code))))
+    kept = []
+    for f in sorted(files, key=lambda f: (Path(f).resolve() != Path(selected).resolve(), info[f][0])):
+        converted, modules = info[f]
+        if not any(modules & info[k][1] and (converted or info[k][0]) for k in kept):
+            kept.append(f)
+    return [f for f in files if f in kept]
 
 
 def strip_verilog_comments(code: str) -> str:
@@ -997,6 +1068,10 @@ class NetlistToVerilogConverter:
         return out_path
 
 
+# Seconds allowed for downloading or building the OpenROAD image (several GB)
+IMAGE_DOWNLOAD_TIMEOUT = 3 * 60 * 60
+
+
 class OpenROADBridge:
     """
     Connects eSim projects to OpenROAD FlowScripts running inside Docker.
@@ -1010,6 +1085,11 @@ class OpenROADBridge:
         self.container_name = "esim_openroad_pipeline"
         self.image_name = "ghcr.io/fossee/esim-openroad-flow:v2.6"
         self.log_callback = log_callback
+        self.run_id = None
+        self.flow_process = None
+        self.stop_requested = False
+        self.copy_error = None
+        self._startup_lock = threading.Lock()
 
         # Attempt to load custom container_name / image_name from config if present
         import configparser
@@ -1199,6 +1279,9 @@ class OpenROADBridge:
             return (2, stem)
         netlist_candidates.sort(key=_net_priority)
 
+        if netlist_candidates and v_candidates and is_unchanged_conversion(v_candidates[0]):
+            # Convert again by default, so that changes in the schematic are not missed
+            return netlist_candidates + v_candidates
         return v_candidates + netlist_candidates
 
     def resolve_project_dir(self, project_name, project_dir=None, input_file_path=None):
@@ -2188,7 +2271,7 @@ class OpenROADBridge:
         }
         for ext in ("*.v", "*.sv"):
             for vf in search_dir.rglob(ext):
-                if any(part.lower() in excluded_dir_names for part in vf.parts):
+                if any(part.lower() in excluded_dir_names for part in vf.relative_to(search_dir).parts):
                     continue
                 if vf.is_file():
                     cand_v.append(vf)
@@ -2196,6 +2279,7 @@ class OpenROADBridge:
             f for f in sorted(list(set(cand_v)))
             if not f.name.lower().endswith(('_tb.v', '_test.v', '_tb.sv', '_test.sv'))
             and not f.stem.lower().endswith(('_tb', '_test'))
+            and f.stem.lower() not in ('tb', 'testbench')
             and not f.stem.lower().startswith(('tb_', 'test_'))
         ]
         def _v_sort_key(f):
@@ -2211,8 +2295,11 @@ class OpenROADBridge:
         if is_netlist_input:
             if NetlistToRTL is not None:
                 try:
-                    conv = NetlistToRTL(str(in_path))
+                    # The pulses in the netlist set the speed of the simulation, the Clock field that of the chip
+                    conv = NetlistToRTL(str(in_path), period_ns=float(clk_period) if clk_period else None)
                     v_out = conv.convert()
+                    for note in conv.notes:
+                        self.emit_log(note, level="WARN", callback=log_callback)
                     if v_out and Path(v_out).exists():
                         v_path = Path(v_out)
                         all_v_files = [v_path]
@@ -2224,6 +2311,9 @@ class OpenROADBridge:
                             has_clk, clk_name = self.detect_clock_port(v_path, top_mod_name=top_mod_name)
                         use_hierarchical = True
                 except Exception as ex:
+                    if getattr(ex, "incomplete_netlist", False):
+                        # The other converter would leave the same parts out without a word
+                        raise
                     self.emit_log(
                         f"NetlistToRTL conversion unhandled exception ({ex}); falling back to standard structural converter.",
                         level="WARN",
@@ -2243,6 +2333,7 @@ class OpenROADBridge:
         else:
             if in_path.suffix.lower() in ('.v', '.sv') and in_path not in cand_v and in_path.exists() and not in_path.name.endswith(('_tb.v', '_test.v', '_tb.sv', '_test.sv')):
                 cand_v.append(in_path)
+            cand_v = drop_converted_duplicates(cand_v, in_path)
             all_v_files = cand_v if cand_v else ([in_path] if in_path.suffix.lower() in ('.v', '.sv') else [])
             v_path = in_path if in_path.suffix.lower() in ('.v', '.sv') else (all_v_files[0] if all_v_files else in_path)
 
@@ -2289,11 +2380,18 @@ class OpenROADBridge:
                     rel_path = vf.resolve().relative_to(search_dir.resolve())
                     if len(rel_path.parts) > 1:
                         rel_posix = rel_path.as_posix()
-                        sub_dir_posix = rel_path.parent.as_posix()
+                        sub_dir_posix = re.sub(r'\s', '_', rel_path.parent.as_posix())
                         if sub_dir_posix not in inc_dirs_extra:
                             inc_dirs_extra.append(sub_dir_posix)
                 except Exception:
                     rel_posix = vf.name
+            # Make splits VERILOG_FILES at spaces, so they must not be in the copied names
+            rel_posix = re.sub(r'\s', '_', rel_posix)
+            stem, ext = os.path.splitext(rel_posix)
+            number = 2
+            while rel_posix.lower() in [name.lower() for name in copied_names]:
+                rel_posix = f"{stem}_{number}{ext}"
+                number += 1
             dest_v = target_dir / rel_posix
             dest_v.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -2404,7 +2502,8 @@ class OpenROADBridge:
                 inc_dirs.append(cand_inc)
         if 'search_dir' in locals() and search_dir and search_dir.exists():
             for root, dirs, files in os.walk(str(search_dir)):
-                rel_root = Path(root).relative_to(search_dir)
+                src_root = Path(root).relative_to(search_dir)
+                rel_root = Path(re.sub(r'\s', '_', str(src_root)))
                 dest_sub = target_dir / rel_root
                 has_inc = False
                 for fname in files:
@@ -2415,6 +2514,10 @@ class OpenROADBridge:
                         try:
                             if fpath.resolve() != dest_file.resolve():
                                 shutil.copy2(fpath, dest_file)
+                            if src_root != rel_root:
+                                # `include "my dir/defs.vh" needs the original folder name, too
+                                (target_dir / src_root).mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(fpath, target_dir / src_root / fname)
                         except Exception:
                             pass
                         has_inc = True
@@ -2443,6 +2546,15 @@ class OpenROADBridge:
                             found_modules.append(m)
             except Exception:
                 pass
+
+        # Included files and macros may define modules that are not visible here
+        if not is_netlist_input and not re.search(r'`(include|define)\b', combined_code):
+            if not found_modules:
+                raise ValueError(f"No Verilog module was found in '{in_path.name}'.")
+            if top_module_override and top_module_override.lower() not in [m.lower() for m in found_modules]:
+                raise ValueError(
+                    f"Top module '{top_module_override}' was not found. Available modules: {', '.join(found_modules)}."
+                )
 
         resolved_top = None
         target_candidates = []
@@ -2781,6 +2893,16 @@ class OpenROADBridge:
                 level="INFO",
                 callback=log_callback
             )
+            default_min = PLATFORM_DEFAULT_MIN_LAYER.get(plat)
+            layers = ROUTING_LAYER_SPECS[plat]["layers"]
+            if default_min in layers and layers.index(routing_layers["MIN_ROUTING_LAYER"]) > layers.index(default_min):
+                self.emit_log(
+                    f"The minimum routing layer is above {plat}'s usual {default_min}. Pins become harder "
+                    "to reach, which can cause routing congestion, DRC violations or very long routing. "
+                    "Leave Min Routing Layer blank unless it is needed.",
+                    level="WARNING",
+                    callback=log_callback
+                )
 
         config_lines.append("")
 
@@ -2955,6 +3077,19 @@ class OpenROADBridge:
             generated_sdc = custom_sdc
         elif use_hierarchical and hasattr(conv, 'sdc_file') and conv.sdc_file and self.is_valid_sdc_file(conv.sdc_file):
             generated_sdc = Path(conv.sdc_file)
+            own_sdc = generated_sdc.with_name(f"{conv.project_name}.sdc")
+            # The converter keeps a file that the user wrote or edited, and writes its own next to it
+            if own_sdc != generated_sdc and self.is_valid_sdc_file(own_sdc) and not chosen_clocks:
+                if is_old_conversion(own_sdc):
+                    self.emit_log(
+                        f"{own_sdc.name} is from an older conversion and is not used. The constraints come from "
+                        f"{generated_sdc.name}. To use it anyway, choose it in the SDC field.",
+                        level="WARN",
+                        callback=log_callback
+                    )
+                else:
+                    generated_sdc = own_sdc
+                    self.emit_log(f"Using the constraints in your own {own_sdc.name}.", level="INFO", callback=log_callback)
         elif project_dir and self.is_valid_sdc_file(Path(project_dir) / f"{project_name}.sdc"):
             generated_sdc = Path(project_dir) / f"{project_name}.sdc"
         elif project_dir and self.is_valid_sdc_file(Path(project_dir) / "constraint.sdc"):
@@ -2983,7 +3118,40 @@ class OpenROADBridge:
         dest_sdc = target_dir / "constraint.sdc"
         if generated_sdc and self.is_valid_sdc_file(generated_sdc):
             try:
-                sdc_txt = Path(generated_sdc).read_text(encoding="utf-8", errors="ignore")
+                sdc_txt = original_txt = Path(generated_sdc).read_text(encoding="utf-8", errors="ignore")
+                just_converted = use_hierarchical and str(generated_sdc) == str(getattr(conv, "sdc_file", ""))
+                if custom_sdc or just_converted:
+                    pass  # the user chose this file, or it already has the period of the Clock field
+                elif is_unchanged_conversion(generated_sdc):
+                    sdc_txt = set_sdc_period(sdc_txt, clk_val)
+                elif is_old_conversion(generated_sdc):
+                    sdc_txt = set_sdc_period(sdc_txt, clk_val)
+                    self.emit_log(
+                        f"{Path(generated_sdc).name} is from an older conversion. Its clock is set to the Clock field "
+                        f"({clk_val:g} ns). To use the file as it is, choose it in the SDC field.",
+                        level="WARN",
+                        callback=log_callback
+                    )
+                else:
+                    periods = re.findall(r"(?m)^[ \t]*create_clock\b.*-period\s+([\d.]+)", sdc_txt)
+                    if periods and all(abs(float(t) - clk_val) > 1e-6 for t in periods):
+                        self.emit_log(
+                            f"{Path(generated_sdc).name} in the project sets the clock to {float(periods[0]):g} ns, so the "
+                            f"Clock field ({clk_val:g} ns) is not used. Edit or remove that file to change the clock.",
+                            level="WARN",
+                            callback=log_callback
+                        )
+                top_inputs = list_input_ports(all_v_files or [v_path], top_mod_name, buses=True)
+                clock_names = re.findall(r'(?m)^[ \t]*create_clock\b.*\[\s*get_ports\s+\{?\s*([a-zA-Z0-9_]+)\s*\}?\s*\]', sdc_txt)
+                wrong = [c for c in clock_names if top_inputs and c not in top_inputs]
+                if wrong:
+                    self.emit_log(
+                        f"{Path(generated_sdc).name} puts a clock on '{wrong[0]}', which is not an input of "
+                        f"'{top_mod_name}', so logic on that clock is not timed. "
+                        f"Available inputs: {', '.join(top_inputs)}.",
+                        level="WARN",
+                        callback=log_callback
+                    )
                 m_cd = re.search(r'(?m)^([ \t]*current_design\s+)([a-zA-Z0-9_$]+)', sdc_txt)
                 if m_cd and m_cd.group(2) != top_mod_name:
                     old_cd = m_cd.group(2)
@@ -2999,6 +3167,8 @@ class OpenROADBridge:
                         level="INFO",
                         callback=log_callback
                     )
+                elif sdc_txt != original_txt:
+                    dest_sdc.write_text(sdc_txt, encoding="utf-8")
                 elif generated_sdc.resolve() != dest_sdc.resolve():
                     shutil.copy2(generated_sdc, dest_sdc)
             except Exception:
@@ -3010,6 +3180,18 @@ class OpenROADBridge:
                     detected_clks = self.detect_clock_ports(vf, top_mod_name=top_mod_name)
                     if detected_clks:
                         break
+            top_inputs = list_input_ports(all_v_files or [v_path], top_mod_name, buses=True)
+            if top_inputs and not chosen_clocks:
+                # The detection also returns signals inside the design, which have no port
+                internal = [c for c in detected_clks if c not in top_inputs]
+                detected_clks = [c for c in detected_clks if c in top_inputs]
+                if internal:
+                    self.emit_log(
+                        f"Clock signal(s) made inside the design get no constraint: {', '.join(internal)}. "
+                        "Logic on them is not timed unless the project has an SDC file that defines them.",
+                        level="WARN",
+                        callback=log_callback
+                    )
 
             sdc_lines = [
                 f"# SDC Timing Constraints for {project_name}",
@@ -3018,15 +3200,14 @@ class OpenROADBridge:
             if detected_clks:
                 primary_clk = detected_clks[0]
                 # For chosen clocks, use 20% of the period as I/O delay, like the netlist
-                # converter, and apply the uncertainty to setup only. On fast PDKs 0.25 ns is
-                # more than a short register path, so as a hold margin it makes OpenROAD insert
-                # hold buffers until it reaches its limit (RSZ-0060).
+                # converter. The uncertainty is for setup only: on fast PDKs 0.25 ns is more
+                # than a short register path, so as a hold margin it leaves hold violations or
+                # makes OpenROAD insert hold buffers until it reaches its limit (RSZ-0060).
                 io_delay = clk_val * 0.2 if chosen_clocks else 0.2
-                setup_only = "-setup " if chosen_clocks else ""
                 for clk_id in detected_clks:
                     sdc_lines.extend([
                         f"create_clock -name {clk_id} -period {clk_val:.4f} [get_ports {clk_id}]",
-                        f"set_clock_uncertainty {setup_only}0.250 [get_clocks {clk_id}]",
+                        f"set_clock_uncertainty -setup 0.250 [get_clocks {clk_id}]",
                     ])
                 if len(chosen_clocks) > 1:
                     groups = " ".join(f"-group [get_clocks {name}]" for name in chosen_clocks)
@@ -3114,6 +3295,7 @@ class OpenROADBridge:
         # Direct container synchronization via docker cp: guarantees all PDKs
         # (sky130hd, nangate45, gf180, ihp-sg13g2) work without depending on host volume mounts.
         dest_container_path = f"/OpenROAD-flow-scripts/flow/designs/esim/{plat}/{safe_proj}"
+        self.copy_error = None
         try:
             subprocess.run([
                 "docker", "exec", self.container_name, "mkdir", "-p", dest_container_path
@@ -3130,12 +3312,16 @@ class OpenROADBridge:
                 f"'/OpenROAD-flow-scripts/flow/reports/{sq_plat}/{sq_proj}'; "
                 f"fi"
             )
-            subprocess.run([
+            copied = subprocess.run([
                 "docker", "exec", self.container_name, "sh", "-c", sync_prep_cmd
             ], capture_output=True, text=True, check=False)
-            subprocess.run([
-                "docker", "cp", f"{Path(target_dir).as_posix()}/.", f"{self.container_name}:{dest_container_path}"
-            ], capture_output=True, text=True, check=False)
+            if copied.returncode == 0:
+                copied = subprocess.run([
+                    "docker", "cp", f"{Path(target_dir).as_posix()}/.", f"{self.container_name}:{dest_container_path}"
+                ], capture_output=True, text=True, check=False)
+            if copied.returncode != 0:
+                self.copy_error = f"Could not copy the design into the container: {(copied.stderr or '').strip()}"
+                self.emit_log(self.copy_error, level="ERROR", callback=log_callback)
             if safe_proj != project_name:
                 alt_dest = f"/OpenROAD-flow-scripts/flow/designs/esim/{plat}/{project_name}"
                 subprocess.run([
@@ -3145,7 +3331,8 @@ class OpenROADBridge:
                     "docker", "cp", f"{Path(target_dir).as_posix()}/.", f"{self.container_name}:{alt_dest}"
                 ], capture_output=True, text=True, check=False)
         except Exception as e:
-            self.emit_log(f"Container synchronization advisory: Failed to sync design folder into container: {e}", level="WARN", callback=log_callback)
+            self.copy_error = f"Could not copy the design into the container: {e}"
+            self.emit_log(self.copy_error, level="ERROR", callback=log_callback)
 
         return target_dir, has_clk, top_mod_name
 
@@ -3361,7 +3548,34 @@ class OpenROADBridge:
                 return True
         return False
 
+    def _run_long(self, cmd, cwd=None, timeout=IMAGE_DOWNLOAD_TIMEOUT):
+        """Runs a download or build that stop_flow() can end. Returns True on success."""
+        with subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ) as proc:
+            deadline = time.monotonic() + timeout
+            while proc.poll() is None:
+                if self.stop_requested or time.monotonic() > deadline:
+                    proc.kill()
+                    return False
+                time.sleep(0.2)
+            return proc.returncode == 0
+
     def ensure_container_running(self, status_callback=None):
+        """
+        Starts Docker and the OpenROAD container if needed. Returns True when the container is
+        running. The window warms up the container in the background, so only one caller may do
+        this at a time: the other one waits, unless the user stops the flow.
+        """
+        while not self._startup_lock.acquire(timeout=0.5):
+            if self.stop_requested:
+                return False
+        try:
+            return not self.stop_requested and self._start_container(status_callback)
+        finally:
+            self._startup_lock.release()
+
+    def _start_container(self, status_callback=None):
         """
         Ensures the Docker daemon is running (auto-starting Docker Desktop if
         needed on Windows) and that the OpenROAD container is started.
@@ -3391,6 +3605,8 @@ class OpenROADBridge:
                 deadline = time.time() + 90
                 while time.time() < deadline:
                     time.sleep(4)
+                    if self.stop_requested:
+                        return False
                     if self._docker_daemon_alive(timeout=5):
                         _cb(f"{get_log_timestamp()} [INFO] Docker Desktop is ready.")
                         break
@@ -3438,26 +3654,22 @@ class OpenROADBridge:
             # Container does not exist -- create via compose or direct official image run
             compose_file = self.workspace_root / "docker-compose.yml"
             if compose_file.exists():
-                _cb(f"{get_log_timestamp()} [INFO] Container not found. Creating via Docker Compose...")
-                subprocess.run(
-                    ["docker", "compose", "up", "-d"],
-                    cwd=str(self.workspace_root),
-                    capture_output=True, text=True, check=False, timeout=180
-                )
+                _cb(f"{get_log_timestamp()} [INFO] Container not found. Creating via Docker Compose. "
+                    "The first run downloads several GB and can take a long time...")
+                self._run_long(["docker", "compose", "up", "-d"], cwd=str(self.workspace_root))
             else:
-                _cb(f"{get_log_timestamp()} [INFO] Container not found. Pulling {self.image_name}...")
-                pull_res = subprocess.run(
-                    ["docker", "pull", self.image_name],
-                    capture_output=True, text=True, check=False, timeout=300
-                )
-                if pull_res.returncode != 0:
+                _cb(f"{get_log_timestamp()} [INFO] Container not found. Downloading {self.image_name}. "
+                    "This is several GB and can take a long time...")
+                pulled = self._run_long(["docker", "pull", self.image_name])
+                if self.stop_requested:
+                    return False
+                if not pulled:
                     dockerfile_dir = Path(__file__).resolve().parent.parent.parent / "openroad"
                     if (dockerfile_dir / "Dockerfile").exists():
                         _cb(f"{get_log_timestamp()} [INFO] Building {self.image_name} locally from openroad/Dockerfile...")
-                        subprocess.run(
-                            ["docker", "build", "-t", self.image_name, str(dockerfile_dir)],
-                            capture_output=True, text=True, check=False, timeout=600
-                        )
+                        self._run_long(["docker", "build", "-t", self.image_name, str(dockerfile_dir)])
+                        if self.stop_requested:
+                            return False
                 self.workspace_root.mkdir(parents=True, exist_ok=True)
                 subprocess.run(
                     [
@@ -3477,7 +3689,8 @@ class OpenROADBridge:
             if running:
                 self._patch_container_save_images()
             return running
-        except Exception:
+        except Exception as ex:
+            _cb(f"{get_log_timestamp()} [ERROR] Could not start the OpenROAD container: {ex}")
             return False
 
     def _patch_container_save_images(self):
@@ -3503,6 +3716,60 @@ class OpenROADBridge:
             pass
 
 
+    def owner_file(self, project_name, platform):
+        """File naming the project folder of the last run. The container keeps one result per name."""
+        folder = self.workspace_root / "results" / "owners" / platform
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / sanitize_id(project_name, is_module=True)
+
+    def set_aside_results(self, project_name, platform, project_dir=None, log_callback=None):
+        """
+        Move the results of the previous run to openroad_out/<platform>_previous, so that a run which
+        fails or is stopped never shows them as its own. The run log and files the user exported stay.
+        Results without a layout do not replace a layout that is kept there: they are deleted.
+        """
+        project_name = str(project_name).strip()
+        for path in (self.workspace_root / "results" / "gds" / platform).glob("*"):
+            if path.name in (f"{project_name}.gds", f"{project_name}.def"):
+                path.unlink()
+        shutil.rmtree(self.workspace_root / "results" / "reports" / platform / project_name, ignore_errors=True)
+
+        project_dir = self.resolve_project_dir(project_name, project_dir)
+        out_dir = Path(project_dir) / "openroad_out" / platform if project_dir else None
+        if not out_dir or not out_dir.is_dir():
+            return
+        made_by_flow = re.compile(
+            rf"{re.escape(project_name)}\.(gds|def)|[1-6]_.*|synth_(stat|check)\.txt|[dg]rt_antennas\.log|congestion.*\.rpt"
+            r"|(final|cts)_.*\.(webp|png)|checkpoints")
+        # The window shows any layout it finds here, so other layouts have to move too
+        old = [f for f in out_dir.iterdir() if made_by_flow.fullmatch(f.name) or f.suffix in (".gds", ".def", ".webp")]
+        if not old:
+            return
+        # The folder above holds copies of the last layout, of any platform
+        for name in (f"{project_name}.gds", f"{project_name}.def"):
+            copy, source = out_dir.parent / name, out_dir / name
+            if copy.is_file() and source.is_file() and copy.stat().st_size == source.stat().st_size \
+                    and int(copy.stat().st_mtime) == int(source.stat().st_mtime):
+                copy.unlink()
+        kept = out_dir.with_name(f"{platform}_previous")
+        kept.mkdir(exist_ok=True)
+        if any(kept.glob("*.gds")) and not any(f.suffix == ".gds" for f in old):
+            for f in old:
+                if not made_by_flow.fullmatch(f.name):
+                    os.replace(f, kept / f.name)
+                elif f.is_dir():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink()
+            self.emit_log(f"The last finished layout is still in {kept}", level="INFO", callback=log_callback)
+            return
+        for f in kept.iterdir():
+            if made_by_flow.fullmatch(f.name):  # files the user added stay
+                shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink()
+        for f in old:
+            os.replace(f, kept / f.name)
+        self.emit_log(f"The results of the previous run are now in {kept}", level="INFO", callback=log_callback)
+
     def execute_flow(self, project_name, target_stage="all", clean=False, platform=None,
                      line_callback=None, project_dir=None, log_to_file=True, _is_auto_recovery=False):
         """
@@ -3513,9 +3780,9 @@ class OpenROADBridge:
         """
         plat = self.normalize_platform(platform or self.platform)
         self.platform = plat
-        safe_proj = sanitize_id(project_name) if (" " in str(project_name)) else project_name
-        # ORFS writes results under DESIGN_NICKNAME (leading-digit names get a 'mod_' prefix).
-        results_proj = sanitize_id(project_name, is_module=True)
+        # prepare_design() copies the design to a folder with the DESIGN_NICKNAME, and ORFS writes
+        # the results under it too. The project name itself may hold characters Make would expand.
+        safe_proj = results_proj = sanitize_id(project_name, is_module=True)
 
         # Resolve target log file for standalone/headless execution
         log_fp = None
@@ -3546,6 +3813,22 @@ class OpenROADBridge:
             if line_callback:
                 line_callback(err_msg)
             return 126, err_msg
+
+        if self.copy_error:
+            # The container may still hold files of an earlier run, so do not start
+            if log_fp:
+                log_fp.close()
+            return 126, self.copy_error
+
+        if self.stop_requested:
+            if log_fp:
+                log_fp.close()
+            return 130, "Stopped before the flow started."
+        if not _is_auto_recovery:
+            self.set_aside_results(project_name, plat, project_dir, line_callback)
+            owner = self.resolve_project_dir(project_name, project_dir)
+            if owner:
+                self.owner_file(project_name, plat).write_text(str(Path(owner).resolve()), encoding="utf-8")
 
         if clean:
             if target_stage in ("all", "finish"):
@@ -3609,15 +3892,13 @@ class OpenROADBridge:
             for ds in range(stage_num + 1, 7):
                 downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/results/{plat}/{results_proj}/base/{ds}_*")
                 downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/objects/{plat}/{safe_proj}/{ds}_*")
+                downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/logs/{plat}/{safe_proj}/base/{ds}_*")
+                downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/reports/{plat}/{safe_proj}/base/{ds}_*")
 
             if stage_num < 6:
                 downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/results/{plat}/{results_proj}/base/6_final.*")
-                downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/reports/{plat}/{safe_proj}/base/6_*")
-            if stage_num < 5:
-                downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/reports/{plat}/{safe_proj}/base/5_*")
+                # All images are made in the last stage
                 downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/reports/{plat}/{safe_proj}/base/*.webp")
-            if stage_num < 4:
-                downstream_patterns.append(f"/OpenROAD-flow-scripts/flow/reports/{plat}/{safe_proj}/base/4_*")
 
             try:
                 quoted_patterns = []
@@ -3634,8 +3915,15 @@ class OpenROADBridge:
             except Exception as e:
                 self.emit_log(f"Stage checkpoint invalidation advisory for {stage_target}: {e}", level="WARN", callback=line_callback)
 
+        if self.stop_requested:
+            if log_fp:
+                log_fp.close()
+            return 130, "Stopped before the flow started."
+        # Every process of this run inherits the id, so stop_flow() can find them
+        self.run_id = uuid.uuid4().hex
         cmd = [
             "docker", "exec",
+            "-e", f"ESIM_RUN_ID={self.run_id}",
             "-e", "QT_QPA_PLATFORM=offscreen",
             "-e", "GUI_IMAGE_PIXELS=3000",
             self.container_name,
@@ -3652,6 +3940,9 @@ class OpenROADBridge:
             bufsize=1,
             universal_newlines=True
         )
+        self.flow_process = proc
+        if self.stop_requested:
+            self.stop_flow()
 
         full_output = []
         try:
@@ -3690,7 +3981,7 @@ class OpenROADBridge:
                 pass
 
         out_text = "".join(full_output)
-        if proc.returncode != 0 and not _is_auto_recovery:
+        if proc.returncode != 0 and not _is_auto_recovery and not self.stop_requested:
             recovered_rc, recovered_out = self._attempt_track2_floorplan_recovery(
                 project_name=project_name,
                 safe_proj=safe_proj,
@@ -3705,6 +3996,37 @@ class OpenROADBridge:
                 return recovered_rc, out_text + "\n" + recovered_out
 
         return proc.returncode, out_text
+
+    def stop_flow(self, proc=None, run_id=None):
+        """
+        Stops the running flow. Ending the local 'docker exec' would leave the tools running
+        inside the container, so the processes of this run are ended there by their run id.
+        Pass proc and run_id to stop a certain run, even if another one starts meanwhile.
+        """
+        if proc is None:
+            self.stop_requested = True
+            proc, run_id = self.flow_process, self.run_id
+        if proc is None:
+            return True
+        script = (
+            "for sig in TERM KILL; do found=; "
+            "for p in /proc/[0-9]*; do "
+            f"if grep -qasF ESIM_RUN_ID={run_id} $p/environ; then kill -$sig ${{p#/proc/}} 2>/dev/null; found=1; fi; "
+            "done; [ -z \"$found\" ] && exit 0; sleep 2; done; exit 1"
+        )
+        # Repeat, because the run may still be starting inside the container
+        for _ in range(10):
+            try:
+                gone = subprocess.run(
+                    ["docker", "exec", self.container_name, "bash", "-c", script],
+                    capture_output=True, text=True, check=False, timeout=60
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                gone = False
+            if gone and proc.poll() is not None:
+                return True
+            time.sleep(1)
+        return False
 
     def _attempt_track2_floorplan_recovery(self, project_name, safe_proj, plat, target_stage,
                                            failed_output, line_callback=None, project_dir=None, log_to_file=True):
@@ -3828,7 +4150,8 @@ class OpenROADBridge:
         Extracts GDS, DEF, reports, logs, micrographs, and intermediate checkpoints (.odb)
         directly from the container using 'docker cp', guaranteeing artifacts reach both the host workspace
         and the project's openroad_out folder without relying on volume bind mounts.
-        Also invalidates downstream host artifacts when running individual stages.
+        execute_flow() has set the results of the previous run aside, so whatever is found belongs to this
+        run, also when it failed. Returns False if the finished layout could not be copied.
         """
         if not project_name or not str(project_name).strip():
             return False
@@ -3870,150 +4193,9 @@ class OpenROADBridge:
         }
         stage_num = stage_map.get(target_stage, 6)
 
-        # If running a single early stage, purge downstream artifacts from host folders
-        if stage_num < 6:
-            for dest in all_dests:
-                for f in dest.glob("*.gds"):
-                    f.unlink(missing_ok=True)
-                for f in dest.glob("*.def"):
-                    f.unlink(missing_ok=True)
-                for f in dest.glob("6_finish.rpt"):
-                    f.unlink(missing_ok=True)
-
-                chk = dest / "checkpoints"
-                if chk.exists():
-                    for ds in range(stage_num + 1, 7):
-                        for cf in chk.glob(f"{ds}_*"):
-                            cf.unlink(missing_ok=True)
-
-                if stage_num < 5:
-                    for img in ("final_all.webp", "final_routing.webp", "final_ir_drop.webp"):
-                        (dest / img).unlink(missing_ok=True)
-                    (dest / "5_route_drc.rpt").unlink(missing_ok=True)
-                    (dest / "5_global_route.rpt").unlink(missing_ok=True)
-
-                if stage_num < 4:
-                    for f in dest.glob("cts_*.webp"):
-                        f.unlink(missing_ok=True)
-                    (dest / "final_cts.webp").unlink(missing_ok=True)
-                    (dest / "4_cts_final.rpt").unlink(missing_ok=True)
-
-                if stage_num < 3:
-                    for img in ("final_placement.webp", "final_resizer.webp"):
-                        (dest / img).unlink(missing_ok=True)
-                    for f in dest.glob("3_*.rpt"):
-                        f.unlink(missing_ok=True)
-
-                if stage_num < 2:
-                    for f in dest.glob("2_*.rpt"):
-                        f.unlink(missing_ok=True)
-
-            (ws_gds / f"{project_name}.gds").unlink(missing_ok=True)
-            (ws_gds / f"{project_name}.def").unlink(missing_ok=True)
-
-        safe_proj = sanitize_id(project_name) if (" " in str(project_name)) else project_name
-        cand_pnames = [project_name, project_name.lower()]
-        if safe_proj not in cand_pnames:
-            cand_pnames.append(safe_proj)
-        if safe_proj.lower() not in cand_pnames:
-            cand_pnames.append(safe_proj.lower())
-        if top_module:
-            if top_module not in cand_pnames:
-                cand_pnames.append(top_module)
-            if top_module.lower() not in cand_pnames:
-                cand_pnames.append(top_module.lower())
-
-        search_dirs = []
-        if project_dir and Path(project_dir).exists():
-            search_dirs.append(Path(project_dir))
-        ws_proj = self.workspace_root / "esim_projects" / project_name
-        if ws_proj.exists():
-            search_dirs.append(ws_proj)
-        designs_proj = self.workspace_root / "esim_projects" / "designs" / plat / project_name
-        if designs_proj.exists():
-            search_dirs.append(designs_proj)
-
-        # Inspect config.mk files if available to extract top module name
-        cfg_files = [
-            self.workspace_root / "esim_projects" / "designs" / plat / project_name / "config.mk",
-            self.workspace_root / "designs" / plat / project_name / "config.mk"
-        ]
-        if project_dir:
-            cfg_files.append(Path(project_dir) / "config.mk")
-        for cfg in cfg_files:
-            if cfg.exists():
-                try:
-                    txt = cfg.read_text(encoding="utf-8", errors="ignore")
-                    m_nick = re.search(r'export\s+DESIGN_NICKNAME\s*=\s*([a-zA-Z0-9_$]+)', txt)
-                    if m_nick:
-                        v = m_nick.group(1).strip()
-                        if v not in cand_pnames:
-                            cand_pnames.append(v)
-                    m_name = re.search(r'export\s+DESIGN_NAME\s*=\s*([a-zA-Z0-9_$]+)', txt)
-                    if m_name:
-                        v = m_name.group(1).strip()
-                        if v not in cand_pnames:
-                            cand_pnames.append(v)
-                except Exception:
-                    pass
-
-        for sdir in search_dirs:
-            for vf in sdir.glob("*.v"):
-                try:
-                    txt = vf.read_text(encoding="utf-8", errors="ignore")
-                    for m in re.findall(r'^[ \t]*module\s+([a-zA-Z0-9_$]+)', txt, re.MULTILINE):
-                        if m not in cand_pnames:
-                            cand_pnames.append(m)
-                        if m.lower() not in cand_pnames:
-                            cand_pnames.append(m.lower())
-                except Exception:
-                    pass
-
-        # Also inspect existing results and reports directories in container
-        try:
-            res = subprocess.run([
-                "docker", "exec", self.container_name, "ls", f"/OpenROAD-flow-scripts/flow/results/{plat}"
-            ], capture_output=True, text=True, check=False)
-            if res.returncode == 0 and res.stdout:
-                for d in res.stdout.split():
-                    d = d.strip()
-                    if d:
-                        for cp in list(cand_pnames):
-                            if d.lower() == cp.lower() and d not in cand_pnames:
-                                cand_pnames.insert(0, d)
-        except Exception:
-            pass
-
-        try:
-            res_rep = subprocess.run([
-                "docker", "exec", self.container_name, "ls", f"/OpenROAD-flow-scripts/flow/reports/{plat}"
-            ], capture_output=True, text=True, check=False)
-            if res_rep.returncode == 0 and res_rep.stdout:
-                for d in res_rep.stdout.split():
-                    d = d.strip()
-                    if d:
-                        for cp in list(cand_pnames):
-                            if d.lower() == cp.lower() and d not in cand_pnames:
-                                cand_pnames.insert(0, d)
-        except Exception:
-            pass
-
-        src_proj = project_name
-        for cp in cand_pnames:
-            chk = subprocess.run([
-                "docker", "exec", self.container_name, "test", "-d", f"/OpenROAD-flow-scripts/flow/results/{plat}/{cp}/base"
-            ], capture_output=True, check=False)
-            if chk.returncode == 0:
-                src_proj = cp
-                break
-        else:
-            for cp in cand_pnames:
-                chk = subprocess.run([
-                    "docker", "exec", self.container_name, "test", "-d", f"/OpenROAD-flow-scripts/flow/reports/{plat}/{cp}/base"
-                ], capture_output=True, check=False)
-                if chk.returncode == 0:
-                    src_proj = cp
-                    break
+        # prepare_design() sets this DESIGN_NICKNAME, and ORFS names the result folders after it
+        src_proj = sanitize_id(project_name, is_module=True)
+        stage_copied = False
 
         for dest in all_dests:
             # 1. Reports and micrographs
@@ -4048,11 +4230,13 @@ class OpenROADBridge:
                         f"/OpenROAD-flow-scripts/flow/results/{plat}/{src_proj}/base/{gds_name}"
                     ], capture_output=True, check=False)
                     if chk_gds.returncode == 0:
-                        subprocess.run([
+                        copied = subprocess.run([
                             "docker", "cp",
                             f"{self.container_name}:/OpenROAD-flow-scripts/flow/results/{plat}/{src_proj}/base/{gds_name}",
                             str(dest / f"{project_name}.gds")
                         ], capture_output=True, text=True, check=False)
+                        stage_copied = stage_copied or (
+                            dest == all_dests[0] and copied.returncode == 0)
                         subprocess.run([
                             "docker", "cp",
                             f"{self.container_name}:/OpenROAD-flow-scripts/flow/results/{plat}/{src_proj}/base/{gds_name}",
@@ -4095,11 +4279,13 @@ class OpenROADBridge:
             }
             for num, odb_name in checkpoint_names.items():
                 if num <= stage_num:
-                    subprocess.run([
+                    copied = subprocess.run([
                         "docker", "cp",
                         f"{self.container_name}:/OpenROAD-flow-scripts/flow/results/{plat}/{src_proj}/base/{odb_name}",
                         str(chk_dir / odb_name)
                     ], capture_output=True, text=True, check=False)
+                    if num == stage_num and dest == all_dests[0] and copied.returncode == 0:
+                        stage_copied = True
 
         if stage_num == 6:
             # Place GDS and DEF directly in workspace results/gds/
@@ -4129,70 +4315,6 @@ class OpenROADBridge:
                     ], capture_output=True, text=True, check=False)
                     break
 
-        # Fallback cache rehydration: if destination lacks GDS or micrographs, check host workspace cache
-        cache_dirs = [
-            self.workspace_root / "esim_projects" / project_name / "openroad_out" / plat,
-            self.workspace_root / "esim_projects" / project_name / "openroad_out",
-            self.workspace_root / "results" / "reports" / plat / project_name,
-        ]
-        resolved_proj = project_dir or target_project_dir
-        if resolved_proj:
-            r_dir = Path(resolved_proj)
-            cache_dirs.extend([
-                r_dir / "openroad_out" / plat,
-                r_dir / "openroad_out",
-            ])
-        repo_root = Path(__file__).resolve().parent
-        if repo_root != self.workspace_root:
-            cache_dirs.extend([
-                repo_root / "esim_projects" / project_name / "openroad_out" / plat,
-                repo_root / "esim_projects" / project_name / "openroad_out",
-                repo_root / "results" / "reports" / plat / project_name,
-            ])
-        esim_home = self._discover_esim_home()
-        if esim_home:
-            cache_dirs.extend([
-                esim_home / "Examples" / project_name / "openroad_out" / plat,
-                esim_home / "examples" / project_name / "openroad_out" / plat,
-                esim_home / "_openroad_workspace" / "esim_projects" / project_name / "openroad_out" / plat,
-            ])
-        for cdir in cache_dirs:
-            if cdir.exists():
-                for dest in all_dests:
-                    if dest != cdir:
-                        for ext in ("*.webp", "*.rpt", "*.json", "*.log", "*.gds", "*.def"):
-                            for f in cdir.glob(ext):
-                                target_f = dest / f.name
-                                if not target_f.exists() or target_f.stat().st_size == 0:
-                                    try:
-                                        shutil.copy2(f, target_f)
-                                    except Exception:
-                                        pass
-                                if f.name in ("6_1_merged.gds", "6_final.gds"):
-                                    named_gds = dest / f"{project_name}.gds"
-                                    if not named_gds.exists() or named_gds.stat().st_size == 0:
-                                        try:
-                                            shutil.copy2(f, named_gds)
-                                        except Exception:
-                                            pass
-                                if f.name in ("6_final.def", "5_route.def"):
-                                    named_def = dest / f"{project_name}.def"
-                                    if not named_def.exists() or named_def.stat().st_size == 0:
-                                        try:
-                                            shutil.copy2(f, named_def)
-                                        except Exception:
-                                            pass
-                        chk_c = cdir / "checkpoints"
-                        dest_chk = dest / "checkpoints"
-                        if chk_c.exists() and dest_chk.exists():
-                            for odb in chk_c.glob("*.odb"):
-                                t_odb = dest_chk / odb.name
-                                if not t_odb.exists():
-                                    try:
-                                        shutil.copy2(odb, t_odb)
-                                    except Exception:
-                                        pass
-
         # Also copy GDS and DEF to flat openroad_out if target_project_dir specified
         if target_project_dir:
             flat_out = Path(target_project_dir) / "openroad_out"
@@ -4218,7 +4340,7 @@ class OpenROADBridge:
                         except Exception:
                             pass
 
-        return True
+        return stage_copied
 
     # Method alias for backwards compatibility
     harvest_stage_artifacts = harvest_results
@@ -4247,7 +4369,11 @@ class OpenROADBridge:
         if not input_file_path or not Path(input_file_path).exists():
             raise FileNotFoundError(f"No valid Verilog or SPICE netlist found for project '{project_name}'.")
 
-        # 3. Prepare design (config.mk, SDC constraints, Verilog)
+        # 3. Prepare design (config.mk, SDC constraints, Verilog). The files are copied into
+        #    the container, so it has to be running first.
+        self.stop_requested = False
+        if not self.ensure_container_running(status_callback=line_callback):
+            return 126, "The OpenROAD container is not available."
         target_dir, has_clk, top_mod = self.prepare_design(
             project_name=project_name,
             input_file_path=input_file_path,
@@ -4264,15 +4390,16 @@ class OpenROADBridge:
             target_stage=target_stage,
             clean=clean,
             platform=plat,
-            line_callback=line_callback
+            line_callback=line_callback,
+            project_dir=project_dir
         )
 
-        if rc != 0:
+        if rc in (126, 130):  # nothing was started
             return rc, output
 
         # 5. Harvest deliverables and micrographs
         self.emit_log("Harvesting generated artifacts and checkpoints to host...", level="INFO", callback=line_callback)
-        self.harvest_results(
+        copied = self.harvest_results(
             project_name=project_name,
             platform=plat,
             target_project_dir=project_dir,
@@ -4280,6 +4407,8 @@ class OpenROADBridge:
             target_stage=target_stage,
             top_module=top_mod
         )
+        if rc == 0 and not copied:
+            return 1, output + "\n[ERROR] The layout could not be copied from the container."
 
         return rc, output
 
@@ -4342,24 +4471,10 @@ class OpenROADBridge:
                 except Exception as ex:
                     self.emit_log(f"Clean operation advisory: Local output directory cleanup encountered: {ex}", level="WARN", callback=log_callback)
 
-        # Resolve aliases dynamically from project Verilog modules and casing variants
+        # Results are stored under the project name or the design nickname made from it. Module
+        # names are not used, because another project may have the same name as one of them.
         safe_p = sanitize_id(proj) if (" " in str(proj)) else proj
-        aliases = {proj, proj.lower(), safe_p, safe_p.lower()}
-        search_dirs = []
-        if project_dir and Path(project_dir).exists():
-            search_dirs.append(Path(project_dir))
-        ws_proj = self.workspace_root / "esim_projects" / proj
-        if ws_proj.exists():
-            search_dirs.append(ws_proj)
-        for sdir in search_dirs:
-            for vf in sdir.glob("*.v"):
-                try:
-                    txt = vf.read_text(encoding="utf-8", errors="ignore")
-                    for m in re.findall(r'^[ \t]*module\s+([a-zA-Z0-9_$]+)', txt, re.MULTILINE):
-                        aliases.add(m)
-                        aliases.add(m.lower())
-                except Exception:
-                    pass
+        aliases = sorted({proj, safe_p, sanitize_id(proj, is_module=True)})
 
         # 2. Clear global workspace cache across all platforms
         try:
@@ -4386,20 +4501,19 @@ class OpenROADBridge:
         try:
             rm_targets = []
             for a in aliases:
-                rm_targets.extend([
-                    f"/OpenROAD-flow-scripts/flow/results/*/{a}",
-                    f"/OpenROAD-flow-scripts/flow/reports/*/{a}",
-                    f"/OpenROAD-flow-scripts/flow/logs/*/{a}",
-                    f"/OpenROAD-flow-scripts/flow/objects/*/{a}",
-                    f"/workspace/results/reports/*/{a}",
-                    f"/workspace/results/gds/*/{a}.*"
-                ])
-            quoted_targets = [f"'{t}'" for t in rm_targets]
-            rm_cmd = "rm -rf " + " ".join(quoted_targets)
-            subprocess.run([
-                "docker", "exec", self.container_name, "bash", "-c", rm_cmd
-            ], capture_output=True, text=True, check=False, timeout=10)
-            purged["container"] = True
+                name = shlex.quote(a)
+                # Quote the name only: quoted wildcards are not expanded by the shell
+                rm_targets.extend(
+                    f"/OpenROAD-flow-scripts/flow/{kind}/*/{name}"
+                    for kind in ("results", "reports", "logs", "objects")
+                )
+                rm_targets.extend([f"/workspace/results/reports/*/{name}", f"/workspace/results/gds/*/{name}.*"])
+            res = subprocess.run([
+                "docker", "exec", self.container_name, "bash", "-c", "rm -rf -- " + " ".join(rm_targets)
+            ], capture_output=True, text=True, check=False, timeout=20)
+            purged["container"] = res.returncode == 0
+            if res.returncode != 0:
+                self.emit_log(f"Clean operation advisory: Container files were not removed: {(res.stderr or '').strip()}", level="WARN", callback=log_callback)
         except Exception as ex:
             self.emit_log(f"Clean operation advisory: Container checkpoint purge encountered: {ex}", level="WARN", callback=log_callback)
 
@@ -4464,8 +4578,7 @@ class OpenROADBridge:
                         or (flat_out / "6_1_merged.gds").exists()
                         or (flat_out / "6_finish.rpt").exists()
                     )
-            if any(stages.values()):
-                return stages
+            return stages
 
         try:
             safe_p = sanitize_id(proj) if (" " in str(proj)) else proj
@@ -4521,6 +4634,7 @@ class OpenROADBridge:
                 "total_power_w": "N/A",
                 "worst_ir_drop_v": "N/A",
                 "worst_slack_ns": "N/A",
+                "worst_hold_slack_ns": "N/A",
                 "clock_fmax_mhz": "N/A",
                 "clock_skew_ns": "N/A",
                 "gds_file": None,
@@ -4553,6 +4667,7 @@ class OpenROADBridge:
             "total_power_w": "N/A",
             "worst_ir_drop_v": "N/A",
             "worst_slack_ns": "N/A",
+            "worst_hold_slack_ns": "N/A",
             "clock_fmax_mhz": "N/A",
             "clock_skew_ns": "N/A",
             "gds_file": None,
@@ -4606,8 +4721,9 @@ class OpenROADBridge:
                     if cand_def.exists():
                         def_path = cand_def
 
-        # Global workspace fallback if local output dir does not contain reports
-        if not r_dir:
+        # Results in the workspace are stored by name only, so they may belong to another project
+        # with the same name. Use them only if this project has no folder.
+        if not r_dir and not project_dir:
             cand_plat = self.workspace_root / "results" / "reports" / plat / proj
             if cand_plat.exists() and (any(cand_plat.glob("*.webp")) or (cand_plat / "synth_stat.txt").exists() or (cand_plat / "checkpoints").exists() or any(cand_plat.glob("*.rpt")) or (cand_plat / f"{proj}.gds").exists() or any(cand_plat.glob("*.gds"))):
                 r_dir = cand_plat
@@ -4676,9 +4792,7 @@ class OpenROADBridge:
                         matches = re.findall(r"\bviolation\b", txt, re.IGNORECASE)
                     metrics["drc_violations"] = len(matches)
             except Exception:
-                metrics["drc_violations"] = 0
-        elif metrics["is_generated"]:
-            metrics["drc_violations"] = 0
+                pass
 
         # 1b. Parse 6_report.json if available (official ORFS machine-readable signoff summary)
         rep_json = r_dir / "6_report.json"
@@ -4703,12 +4817,20 @@ class OpenROADBridge:
                 if u_val is not None:
                     metrics["utilization_pct"] = str(int(round(float(u_val) * 100.0)))
 
-                fmax_val = jdata.get("finish__timing__fmax") or jdata.get("finish__timing__fmax__clock:clk") or jdata.get("finish__timing__fmax__clock:core_clock")
+                # OpenSTA reports 1e39 when no path is constrained by a clock
+                metrics["untimed"] = abs(float(jdata.get("finish__timing__setup__ws", 0))) > 1e30
+
+                fmax_val = None if metrics["untimed"] else jdata.get("finish__timing__fmax") or jdata.get("finish__timing__fmax__clock:clk") or jdata.get("finish__timing__fmax__clock:core_clock")
                 if fmax_val is not None:
                     metrics["clock_fmax_mhz"] = f"{float(fmax_val)/1e6:.2f}"
 
-                if "finish__timing__setup__ws" in jdata:
-                    metrics["worst_slack_ns"] = f"{float(jdata['finish__timing__setup__ws']):.2f}"
+                if "finish__timing__setup__ws" in jdata and abs(float(jdata["finish__timing__setup__ws"])) < 1e30:
+                    metrics["setup_slack"] = float(jdata["finish__timing__setup__ws"])
+                    metrics["worst_slack_ns"] = f"{metrics['setup_slack']:.2f}"
+
+                if "finish__timing__hold__ws" in jdata and abs(float(jdata["finish__timing__hold__ws"])) < 1e30:
+                    metrics["hold_slack"] = float(jdata["finish__timing__hold__ws"])
+                    metrics["worst_hold_slack_ns"] = f"{metrics['hold_slack']:.2f}"
 
                 skew_val = jdata.get("finish__clock__skew__setup") or jdata.get("finish__clock__skew__hold")
                 if skew_val is not None:
@@ -4752,17 +4874,17 @@ class OpenROADBridge:
                 if m_ir:
                     metrics["worst_ir_drop_v"] = m_ir.group(1)
 
+                if re.search(r"worst slack(?:\s+max)?\s+(?:INF|1(?:\.0+)?e\+?39)", txt, re.IGNORECASE):
+                    metrics["untimed"] = True
                 m_slack = re.search(r"worst slack(?:\s+max)?\s+([\-\d\.]+)", txt)
-                if m_slack:
-                    slack = float(m_slack.group(1))
-                    metrics["worst_slack_ns"] = f"{slack:.2f}"
-                    period = 10.0
-                    fmax = 1000.0 / max(0.5, (period - slack))
-                    metrics["clock_fmax_mhz"] = f"{fmax:.2f}"
+                if m_slack and "setup_slack" not in metrics:
+                    metrics["setup_slack"] = float(m_slack.group(1))
+                    metrics["worst_slack_ns"] = f"{metrics['setup_slack']:.2f}"
 
-                m_fmax = re.search(r"fmax\s*=\s*([\d\.]+)", txt)
-                if m_fmax:
-                    metrics["clock_fmax_mhz"] = m_fmax.group(1)
+                # One line per clock: the slowest clock is the limit
+                fmax_values = re.findall(r"fmax\s*=\s*(\d+(?:\.\d+)?)", txt)
+                if fmax_values and metrics["clock_fmax_mhz"] == "N/A" and not metrics.get("untimed"):
+                    metrics["clock_fmax_mhz"] = min(fmax_values, key=float)
             except Exception:
                 pass
 
@@ -4844,6 +4966,32 @@ class OpenROADBridge:
                 pass
 
         return metrics
+
+    @staticmethod
+    def signoff_problems(metrics):
+        """Describe what is not clean in the metrics of a finished layout, empty if all is well."""
+        problems = []
+        drc = metrics.get("drc_violations", "N/A")
+        if drc == "N/A":
+            problems.append("No routing DRC report was found, so the design rules were not checked.")
+        elif drc:
+            problems.append(
+                f"{drc} routing DRC violation(s) remain. If a minimum routing layer is set, "
+                "clear it or choose a lower one. A lower utilization can help too."
+            )
+        if metrics.get("untimed"):
+            problems.append(
+                "Timing was not checked: no clock reaches the logic. Check the clock names in the SDC file "
+                "or choose the clock port in Flow Setup."
+            )
+        for key, text in (
+            ("setup_slack", "Setup timing is not met (worst slack {:.3g} ns). Increase the clock period."),
+            ("hold_slack", "Hold timing is not met (worst slack {:.3g} ns). A longer clock period does not fix this."),
+        ):
+            slack = metrics.get(key)
+            if slack is not None and slack < 0:
+                problems.append(text.format(slack))
+        return problems
 
     @staticmethod
     def categorize_project_tier(project_name, project_dir=None):
@@ -5135,6 +5283,10 @@ if __name__ == "__main__":
     sys.stdout.write("-" * 72 + '\n')
 
     if cli_args.run:
+        # The design files are copied into the container, so it has to be running first
+        if not cli_bridge.ensure_container_running(status_callback=lambda line: sys.stdout.write(line + '\n')):
+            sys.stderr.write("[ERROR] The OpenROAD container is not available." + '\n')
+            sys.exit(126)
         sys.stdout.write("[INFO] Preparing design and staging configuration..." + '\n')
         cli_bridge.prepare_design(
             cli_args.project,
@@ -5164,9 +5316,19 @@ if __name__ == "__main__":
             sys.exit(exit_code)
         sys.stdout.write(f"\n[SUCCESS] Stage '{cli_args.stage}' completed with exit code 0." + '\n')
 
-    if cli_args.harvest or (cli_args.run and cli_args.stage in ("all", "finish")):
+    if cli_args.harvest and not cli_args.run:
+        owner_file = cli_bridge.owner_file(cli_args.project, norm_plat)
+        owner = owner_file.read_text(encoding="utf-8") if owner_file.is_file() else None
+        if owner and owner != str(Path(resolved_dir).resolve()):
+            sys.stderr.write(f"[ERROR] The last run of '{cli_args.project}' was for {owner}.\n")
+            sys.exit(1)
+
+    if cli_args.harvest or cli_args.run:
         sys.stdout.write("\n[INFO] Harvesting generated GDSII, reports, and micrographs to host..." + '\n')
-        cli_bridge.harvest_results(cli_args.project, platform=cli_args.platform, project_dir=resolved_dir, target_stage=cli_args.stage)
+        if not cli_bridge.harvest_results(
+                cli_args.project, platform=cli_args.platform, project_dir=resolved_dir, target_stage=cli_args.stage):
+            sys.stderr.write("[ERROR] The results could not be copied from the container.\n")
+            sys.exit(1)
         dest_p = Path(resolved_dir) / "openroad_out" / norm_plat
         sys.stdout.write(f"[SUCCESS] Deliverables harvested to: {dest_p}" + '\n')
 

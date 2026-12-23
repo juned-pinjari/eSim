@@ -305,6 +305,35 @@ def test_output_does_not_follow_symlinks(tmp_path):
     assert not target.exists()
 
 
+def test_bridge_uses_the_returned_rtl_and_sdc(tmp_path, monkeypatch):
+    import openroad_bridge
+
+    def no_container(*args, **kwargs):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(openroad_bridge.subprocess, "run", no_container)
+    project = tmp_path / "project"
+    project.mkdir()
+    netlist = write_netlist(project, SIMPLE_GATE)
+    (project / "design_core.v").write_text("module handwritten; endmodule\n")
+    (project / "design_core_tb.v").write_text("module handwritten_tb; endmodule\n")
+    handwritten_sdc = project / "design_core.sdc"
+    handwritten_sdc.write_text("create_clock -name user_clock -period 25\n")
+    bridge = openroad_bridge.OpenROADBridge(workspace_root=tmp_path)
+    bridge.prepare_design("design_core", netlist, project_dir=project)
+    design_core = tmp_path / "esim_projects/designs/sky130hd/design_core"
+    config = (design_core / "config.mk").read_text()
+    assert "design_core_netlist.v" in config
+    assert "design_core_netlist_tb.v" not in config
+    assert (design_core / "design_core_netlist_tb.v").is_file()
+    assert (design_core / "constraint.sdc").read_bytes() == handwritten_sdc.read_bytes()
+    other_sdc = handwritten_sdc.rename(project / "other.sdc")
+    bridge.prepare_design("design_core", netlist, project_dir=project)
+    assert (design_core / "constraint.sdc").read_bytes() == (project / "design_core.sdc").read_bytes()
+    bridge.prepare_design("design_core", netlist, project_dir=project, sdc_file=other_sdc)
+    assert (design_core / "constraint.sdc").read_bytes() == other_sdc.read_bytes()
+
+
 DFF = ".model flop d_dff"
 
 

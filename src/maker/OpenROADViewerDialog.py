@@ -75,21 +75,21 @@ except ImportError:
 # Relative / local import of bridge
 try:
     from maker.openroad_bridge import (
-        OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+        OpenROADBridge, diagnose_stage_failure, get_log_timestamp, sanitize_id, top_module_name_compat,
         get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports,
         parse_extra_config, check_routing_conflict
     )
 except ImportError:
     try:
         from openroad_bridge import (
-            OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+            OpenROADBridge, diagnose_stage_failure, get_log_timestamp, sanitize_id, top_module_name_compat,
             get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports,
             parse_extra_config, check_routing_conflict
         )
     except ImportError:
         try:
             from eSim_OpenROAD_Integration.openroad_bridge import (
-                OpenROADBridge, diagnose_stage_failure, get_log_timestamp, top_module_name_compat,
+                OpenROADBridge, diagnose_stage_failure, get_log_timestamp, sanitize_id, top_module_name_compat,
                 get_routing_layers, resolve_routing_layers, parse_clock_ports, list_input_ports,
                 parse_extra_config, check_routing_conflict
             )
@@ -556,6 +556,9 @@ class StageDiagnosticsDialog(QDialog):
             pass
 
 
+STOP_AT_EXIT_SECONDS = 10  # eSim closes after this time, even if Docker does not answer
+
+
 class OpenROADWorker(QThread):
     """
     Background worker thread executing the Dockerized OpenROAD FlowScripts
@@ -565,6 +568,10 @@ class OpenROADWorker(QThread):
     log_line = pyqtSignal(str)
     status_update = pyqtSignal(str)
     pipeline_finished = pyqtSignal(bool, str)
+    harvesting = pyqtSignal()
+    # Running workers by (project name, platform). They use the same folder in the container, and
+    # a thread must not be deleted while it runs, even if its window is closed.
+    active = {}
 
     def __init__(self, bridge, project_name, input_file, clk_period=10.0, core_density=45,
                  project_dir=None, target_stage="all", clean=False, platform="sky130hd",
@@ -601,6 +608,16 @@ class OpenROADWorker(QThread):
     def run(self):
         try:
             stage_desc = f"Stage: {self.target_stage}" if self.target_stage != "all" else "Full Pipeline (All Stages)"
+            # The design files are copied into the container, so it has to be running first
+            self.status_update.emit("Checking the OpenROAD container...")
+            running = self.bridge.ensure_container_running(status_callback=self.log_line.emit)
+            if self.bridge.stop_requested:
+                self.pipeline_finished.emit(False, "Stopped by the user.")
+                return
+            if not running:
+                self.pipeline_finished.emit(False, "Docker is not available. See the log for details.")
+                return
+
             self.status_update.emit(f"Preparing design [{self.platform}] - {stage_desc}...")
             self.log_line.emit(f"[INFO] Preparing design for {self.project_name} on {self.platform} ({stage_desc})...\n")
 
@@ -661,13 +678,21 @@ class OpenROADWorker(QThread):
                 log_to_file=False
             )
 
-            if rc != 0:
-                self.pipeline_finished.emit(False, f"Flow execution exited with code {rc}")
+            stopped = self.bridge.stop_requested
+            if stopped:
+                self.log_line.emit("[INFO] Flow stopped by the user.\n")
+                if rc == 130:  # stopped before anything was started
+                    self.pipeline_finished.emit(False, "Stopped by the user.")
+                    return
+            elif rc == 126:  # nothing was started
+                self.pipeline_finished.emit(False, output.strip() or "The flow could not be started.")
                 return
 
+            # Also after a failure, so the window shows the stages that did finish
+            self.harvesting.emit()
             self.status_update.emit("Harvesting generated artifacts and intermediate checkpoints...")
             self.log_line.emit("\n[INFO] Harvesting generated artifacts and checkpoints to host...\n")
-            self.bridge.harvest_results(
+            copied = self.bridge.harvest_results(
                 self.project_name,
                 platform=self.platform,
                 target_project_dir=self.project_dir,
@@ -675,6 +700,17 @@ class OpenROADWorker(QThread):
                 target_stage=self.target_stage,
                 top_module=self.top_module_override or top_mod
             )
+
+            if stopped:
+                self.pipeline_finished.emit(False, "Stopped by the user.")
+                return
+            if rc != 0:
+                self.pipeline_finished.emit(False, f"Flow execution exited with code {rc}")
+                return
+            if not copied:
+                self.log_line.emit("[ERROR] The layout could not be copied from the container.\n")
+                self.pipeline_finished.emit(False, "The layout could not be copied from the container.")
+                return
 
             self.status_update.emit(f"Execution complete: {stage_desc}")
             self.pipeline_finished.emit(True, f"OpenROAD target '{self.target_stage}' completed successfully.")
@@ -698,11 +734,12 @@ class MicrographViewer(QScrollArea):
 
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setStyleSheet("background-color: transparent;")
+        self.image_label.setStyleSheet("background-color: transparent; border: none;")
         self.setWidget(self.image_label)
 
         self.original_pixmap = None
         self.zoom_factor = 1.0
+        self.fit_mode = True  # follow the window size until the user zooms
         self.current_image_path = None
         self._pan_active = False
         self._pan_start = QPoint()
@@ -737,29 +774,42 @@ class MicrographViewer(QScrollArea):
 
         self.current_image_path = str(image_path)
         self.original_pixmap = pix
-        self.zoom_factor = 1.0
-        self.update_view()
+        self.fit_to_view()
 
     def zoom(self, delta):
         if self.original_pixmap is None:
             return
-        self.zoom_factor = max(0.2, min(5.0, self.zoom_factor + delta))
+        self.fit_mode = False
+        lowest = min(0.2, self.fit_factor())
+        self.zoom_factor = max(lowest, min(5.0, self.zoom_factor + delta))
         self.update_view()
 
     def reset_zoom(self):
         if self.original_pixmap is None:
             return
+        self.fit_mode = False
         self.zoom_factor = 1.0
         self.update_view()
+
+    def fit_factor(self):
+        """Returns the zoom at which the whole image is visible."""
+        viewport_size = self.viewport().size()
+        w_ratio = viewport_size.width() / max(1, self.original_pixmap.width())
+        h_ratio = viewport_size.height() / max(1, self.original_pixmap.height())
+        return min(w_ratio, h_ratio, 1.0)
 
     def fit_to_view(self):
         if self.original_pixmap is None:
             return
-        viewport_size = self.viewport().size()
-        w_ratio = viewport_size.width() / max(1, self.original_pixmap.width())
-        h_ratio = viewport_size.height() / max(1, self.original_pixmap.height())
-        self.zoom_factor = min(w_ratio, h_ratio, 1.0)
+        self.fit_mode = True
+        self.zoom_factor = self.fit_factor()
         self.update_view()
+
+    def resizeEvent(self, event):
+        # A tab that is not shown yet has no real size, so the fit is repeated when it gets one
+        super().resizeEvent(event)
+        if self.fit_mode:
+            self.fit_to_view()
 
     def update_view(self):
         if self.original_pixmap is None:
@@ -906,6 +956,9 @@ class OpenROADViewerWidget(QWidget):
     Provides stage-by-stage granular controls, multi-PDK selection,
     top-module selection, live terminal logging, and photolithography micrographs.
     """
+    docker_status = pyqtSignal(str)
+    stop_failed = pyqtSignal(object)
+
     def __init__(self, project_name=None, project_dir=None, parent=None):
         super().__init__(parent)
         self.project_name = project_name or ""
@@ -924,7 +977,12 @@ class OpenROADViewerWidget(QWidget):
         self.refresh_metrics_and_views()
         self.rehydrate_console()
         self.sync_theme_with_esim(force=True)
+        if parent is not None:
+            parent.installEventFilter(self)
 
+        self.docker_status.connect(self.show_docker_status)
+        self.stop_failed.connect(self.on_stop_failed)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.stop_before_exit)
         # Warm up Docker Desktop in the background so it is ready when user clicks Run.
         QTimer.singleShot(500, self._warm_up_docker)
 
@@ -934,8 +992,13 @@ class OpenROADViewerWidget(QWidget):
         Silently verifies Docker is running and starts it if needed.
         Progress messages are shown in the status bar only.
         """
+        # Runs in a background thread, so the text goes through a signal: Qt widgets may only
+        # be changed from the main thread.
         def _status(msg):
-            self.status_bar.setText(f"Docker: {msg}")
+            try:
+                self.docker_status.emit(f"Docker: {msg}")
+            except RuntimeError:
+                pass  # the window was closed meanwhile
 
         def _bg():
             ok = self.bridge.ensure_container_running(status_callback=_status)
@@ -1222,7 +1285,7 @@ class OpenROADViewerWidget(QWidget):
                 if it0:
                     it0.setForeground(text_color)
                 if it1:
-                    if "Violations (Clean Signoff)" in it1.text() or "0 Violations" in it1.text():
+                    if "Violations (Clean Routing)" in it1.text() or it1.text().startswith("0 Violations"):
                         it1.setForeground(green_color)
                     else:
                         it1.setForeground(text_color)
@@ -1809,6 +1872,37 @@ class OpenROADViewerWidget(QWidget):
         self.save_settings()
         super().closeEvent(event)
 
+    def eventFilter(self, watched, event):
+        """Closing the eSim tab closes the dock around this window, not the window itself."""
+        if event.type() == QtCore.QEvent.Type.Close and not self.prepare_to_close():
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def prepare_to_close(self):
+        """Save the settings and stop a running flow. Returns False if the user keeps the window."""
+        worker = self.worker
+        if worker is not None and worker.isRunning():
+            answer = _dlg_call(
+                "question", self, "Flow Still Running",
+                "The OpenROAD flow is still running. Stop it and close this window?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        if worker is not None and worker.isRunning():  # it may have ended meanwhile
+            for signal in (worker.log_line, worker.status_update, worker.pipeline_finished, worker.harvesting):
+                signal.disconnect()
+            self.bridge.stop_requested = True
+            # Stopping can take long if Docker hangs, so it must not hold up eSim
+            stopper = threading.Thread(target=self.bridge.stop_flow, daemon=True)
+            stopper.start()
+            QtWidgets.QApplication.instance().aboutToQuit.connect(
+                lambda: (stopper.join(STOP_AT_EXIT_SECONDS), worker.wait(5000)))
+            self.worker = None
+        self.save_settings()
+        return True
+
     def init_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(8, 8, 8, 8)
@@ -2038,6 +2132,7 @@ class OpenROADViewerWidget(QWidget):
             }
             QPushButton:hover { background-color: #0284c7; color: #ffffff; }
         """)
+        self._unlock_after_run = []
         self.btn_constraints_accordion.clicked.connect(self.toggle_constraints_accordion)
         c_mode_row.addWidget(self.btn_constraints_accordion)
 
@@ -2246,6 +2341,16 @@ class OpenROADViewerWidget(QWidget):
         self.btn_run_all.setStyleSheet("background-color: #2563eb; color: #ffffff; font-weight: bold; font-size: 12px; padding: 5px 14px; border-radius: 4px;")
         self.btn_run_all.clicked.connect(lambda: self.run_flow(target_stage="all", clean=True))
         stage_layout.addWidget(self.btn_run_all)
+
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setToolTip("Stop the running flow")
+        self.btn_stop.setStyleSheet("""
+            QPushButton { background-color: #b91c1c; color: #ffffff; font-weight: bold; font-size: 12px; padding: 5px 14px; border-radius: 4px; }
+            QPushButton:disabled { background-color: #0f172a; color: #475569; }
+        """)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop_flow)
+        stage_layout.addWidget(self.btn_stop)
 
         self.stage_buttons = {}
         stage_defs = [
@@ -2561,7 +2666,7 @@ class OpenROADViewerWidget(QWidget):
         vbox.setContentsMargins(16, 16, 16, 16)
         vbox.setSpacing(16)
 
-        self.metrics_table = QTableWidget(10, 2)
+        self.metrics_table = QTableWidget(11, 2)
         self.metrics_table.setHorizontalHeaderLabels(["Design Signoff Parameter", "Extracted Value"])
         self.metrics_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.metrics_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -2610,7 +2715,7 @@ class OpenROADViewerWidget(QWidget):
         if self.project_dir:
             candidates = self.bridge.detect_project_inputs(self.project_dir)
 
-        if not candidates:
+        if not candidates and not self.project_dir:
             ws_folder = self.bridge.workspace_root / "esim_projects" / self.project_name
             if ws_folder.exists():
                 candidates = self.bridge.detect_project_inputs(ws_folder)
@@ -2639,7 +2744,7 @@ class OpenROADViewerWidget(QWidget):
         if self.project_dir and Path(self.project_dir).exists():
             search_dirs.append(Path(self.project_dir))
         ws_folder = self.bridge.workspace_root / "esim_projects" / self.project_name
-        if ws_folder.exists():
+        if not search_dirs and ws_folder.exists():
             search_dirs.append(ws_folder)
 
         for sdir in search_dirs:
@@ -2786,16 +2891,55 @@ class OpenROADViewerWidget(QWidget):
 
     def set_controls_enabled(self, enabled):
         self.btn_run_all.setEnabled(enabled)
+        self.btn_stop.setEnabled(not enabled)
         self.btn_clean.setEnabled(enabled)
         for btn in self.stage_buttons.values():
             btn.setEnabled(enabled)
-        self.pdk_combo.setEnabled(enabled)
-        self.input_combo.setEnabled(enabled)
-        self.top_mod_combo.setEnabled(enabled)
-        self.min_layer_combo.setEnabled(enabled)
-        self.max_layer_combo.setEnabled(enabled)
-        self.clock_port_combo.setEnabled(enabled)
-        self.extra_config_edit.setEnabled(enabled)
+        # The inputs of a running flow stay as they were used. The section can still be opened to read them.
+        self.constraints_accordion_container.setEnabled(enabled)
+        inputs = (
+            self.pdk_combo, self.input_combo, self.top_mod_combo, self.clk_edit, self.density_edit,
+            self.radio_mode_auto, self.radio_mode_fixed,
+        )
+        if not enabled:
+            # Hard macros keep the PDK and Track 2 locked, and Track 1 the density
+            self._unlock_after_run = [w for w in inputs if w.isEnabled()]
+        for widget in inputs if not enabled else self._unlock_after_run:
+            widget.setEnabled(enabled)
+
+    def stop_flow(self):
+        """Stops the running flow in the background; the worker then reports it as stopped."""
+        if self.worker is None or not self.worker.isRunning():
+            return
+        self.btn_stop.setEnabled(False)
+        self.update_status("Stopping the flow...")
+        self.bridge.stop_requested = True
+        proc, run_id = self.bridge.flow_process, self.bridge.run_id
+        if proc is None:
+            return  # still starting: the worker checks the flag
+
+        def _stop():
+            if not self.bridge.stop_flow(proc, run_id):
+                self.stop_failed.emit(proc)
+        threading.Thread(target=_stop, daemon=True).start()
+
+    def stop_before_exit(self):
+        """Ends a running flow when eSim closes, or it would go on inside the container."""
+        if self.worker is not None and self.worker.isRunning():
+            stopper = threading.Thread(target=self.bridge.stop_flow, daemon=True)
+            stopper.start()
+            stopper.join(STOP_AT_EXIT_SECONDS)
+            self.worker.wait(5000)
+
+    def on_stop_failed(self, proc):
+        if self.bridge.flow_process is proc and self.worker is not None and self.worker.isRunning():
+            self.btn_stop.setEnabled(True)
+            self.update_status("The flow could not be stopped. Check Docker and press Stop again.")
+
+    def show_docker_status(self, text):
+        """Shows the background Docker check, unless a flow is using the status bar."""
+        if self.worker is None or not self.worker.isRunning():
+            self.status_bar.setText(text)
 
     def refresh_metrics_and_views(self):
         plat = self.current_platform()
@@ -2811,9 +2955,10 @@ class OpenROADViewerWidget(QWidget):
                 ("Chip Core Area", f"{m['core_area_um2']} um^2"),
                 ("Core Utilization", f"{m['utilization_pct']} %" if m['utilization_pct'] != "N/A" else "Standard Cell Placement"),
                 ("Standard Cell Count", f"{m['total_cells']} cells"),
-                ("Design Rule Violations (DRC)", f"{m['drc_violations']} Violations (Clean Signoff)" if m['drc_violations'] == 0 else f"{m['drc_violations']} Violations"),
-                ("Maximum Clock Frequency", f"{m['clock_fmax_mhz']} MHz" if m['clock_fmax_mhz'] != "N/A" else "N/A (Combinational)"),
+                ("Routing DRC Violations", "Not checked (no DRC report)" if m['drc_violations'] == "N/A" else f"{m['drc_violations']} Violations (Clean Routing)" if m['drc_violations'] == 0 else f"{m['drc_violations']} Violations"),
+                ("Maximum Clock Frequency", f"{m['clock_fmax_mhz']} MHz" if m['clock_fmax_mhz'] != "N/A" else "N/A"),
                 ("Worst Setup Slack", f"{m['worst_slack_ns']} ns" if m['worst_slack_ns'] != "N/A" else "N/A"),
+                ("Worst Hold Slack", f"{m['worst_hold_slack_ns']} ns" if m['worst_hold_slack_ns'] != "N/A" else "N/A"),
                 ("Total Power Consumption", f"{m['total_power_w']} W"),
                 ("Clock Tree Skew", f"{m['clock_skew_ns']} ns" if m['clock_skew_ns'] != "N/A" else "N/A"),
                 ("GDSII Layout File", f"{m['gds_file']} ({m['gds_size_kb']} KB)" if m['gds_file'] else "Not generated yet")
@@ -2826,7 +2971,8 @@ class OpenROADViewerWidget(QWidget):
                 if hasattr(self, 'master_tabs'):
                     self.master_tabs.setCurrentWidget(self.master_tab_inspection)
             self.status_bar.setText(f"Layout ready: {os.path.basename(m['gds_file'])} ({m['gds_size_kb']} KB) | DRC: {m['drc_violations']} violations")
-            self.status_bar.setStyleSheet("color: #45c486; font-size: 13px; font-weight: bold;")
+            bar_color = "#45c486" if not self.bridge.signoff_problems(m) else "#f59e0b"
+            self.status_bar.setStyleSheet(f"color: {bar_color}; font-size: 13px; font-weight: bold;")
             self.progress_bar.setValue(100)
         else:
             has_synth = m.get("total_cells") not in (None, "N/A")
@@ -2838,9 +2984,10 @@ class OpenROADViewerWidget(QWidget):
                 ("Chip Core Area", area_info),
                 ("Core Utilization", "Standard Cell Placement" if has_synth else "Not synthesized yet on this PDK"),
                 ("Standard Cell Count", cell_info),
-                ("Design Rule Violations (DRC)", "Pending detailed routing (Stage 5)"),
+                ("Routing DRC Violations", "Pending detailed routing (Stage 5)"),
                 ("Maximum Clock Frequency", "Pending timing analysis"),
                 ("Worst Setup Slack", "Pending timing analysis"),
+                ("Worst Hold Slack", "Pending timing analysis"),
                 ("Total Power Consumption", "Pending signoff (Stage 6)"),
                 ("Clock Tree Skew", "Pending CTS (Stage 4)"),
                 ("GDSII Layout File", "Pending layout stream-out (click 'Run All Stages')")
@@ -2938,17 +3085,11 @@ class OpenROADViewerWidget(QWidget):
         candidate_dirs = []
         if self.project_dir and Path(self.project_dir).exists():
             candidate_dirs.append(Path(self.project_dir))
-        if hasattr(self, 'bridge') and hasattr(self.bridge, 'resolve_project_dir'):
+        else:
+            # Another project may have the same name, so look by name only without a project folder
             resolved = self.bridge.resolve_project_dir(self.project_name)
-            if resolved and Path(resolved).exists() and Path(resolved) not in candidate_dirs:
+            if resolved and Path(resolved).exists():
                 candidate_dirs.append(Path(resolved))
-        if hasattr(self, 'bridge') and hasattr(self.bridge, 'workspace_root'):
-            ws_cand = self.bridge.workspace_root / "esim_projects" / self.project_name
-            if ws_cand.exists() and ws_cand not in candidate_dirs:
-                candidate_dirs.append(ws_cand)
-        for base in [Path.home() / "esim_workspace" / self.project_name, Path.home() / "eSim_Workspace" / self.project_name]:
-            if base.exists() and base not in candidate_dirs:
-                candidate_dirs.append(base)
 
         log_names = [
             "openroad_execution.log",
@@ -2987,13 +3128,13 @@ class OpenROADViewerWidget(QWidget):
         """
         log_path = self.get_execution_log_path(platform=platform)
         if not log_path or not log_path.exists():
-            self.log_console.clear()
+            self.clear_console_log()
             return False
 
         try:
             stat = log_path.stat()
             if stat.st_size == 0:
-                self.log_console.clear()
+                self.clear_console_log()
                 return False
 
             max_bytes = 2 * 1024 * 1024  # 2MB tail threshold
@@ -3018,10 +3159,11 @@ class OpenROADViewerWidget(QWidget):
                 content = content.replace("\x00", "")
 
             if not content.strip():
-                self.log_console.clear()
+                self.clear_console_log()
                 return False
 
             self.log_console.setPlainText(content)
+            self._raw_log_lines = content.splitlines(keepends=True)
 
             if attach_banner:
                 banner = "[INFO] Rehydrated execution logs from previous physical design run."
@@ -3032,7 +3174,7 @@ class OpenROADViewerWidget(QWidget):
             )
             return True
         except Exception:
-            self.log_console.clear()
+            self.clear_console_log()
             return False
 
     def clean_project(self):
@@ -3057,7 +3199,7 @@ class OpenROADViewerWidget(QWidget):
             self.log_console.appendPlainText(f"[INFO] Cleaning build cache and checkpoints for '{proj}' across all platforms...\n")
 
             # 1. Perform deep purge across host local output, global workspace, and Docker container
-            self.bridge.clean_project(proj, self.project_dir)
+            purged = self.bridge.clean_project(proj, self.project_dir)
 
             # 4. Explicitly clear all micrograph tabs to empty placeholder state
             self.layout_viewer.load_image(None, project_name=self.project_name)
@@ -3086,7 +3228,12 @@ class OpenROADViewerWidget(QWidget):
             self.status_bar.setText(f"Status: Project '{proj}' thoroughly cleaned across all platforms. Ready to synthesize.")
             self.status_bar.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 500;")
             self.progress_bar.setValue(0)
-            self.log_console.appendPlainText(f"[INFO] Clean complete for '{proj}'. Host, Docker, canvas, and metrics reset.\n")
+            if purged.get("container"):
+                self.log_console.appendPlainText(f"[INFO] Clean complete for '{proj}'. Host, Docker, canvas, and metrics reset.\n")
+            else:
+                self.status_bar.setText(f"Status: '{proj}' was cleaned on this computer, but not in the container.")
+                self.log_console.appendPlainText(
+                    "[WARN] The files in the container were not removed. Start Docker and clean again.\n")
 
         except Exception as e:
             _dlg_call("warning", self, "Clean Advisory", f"Encountered issue while cleaning project: {e}")
@@ -3219,6 +3366,13 @@ class OpenROADViewerWidget(QWidget):
                         self.macro_tcl_edit.setFocus()
                     return
 
+            run_key = (sanitize_id(self.project_name, is_module=True), self.current_platform())
+            if run_key in OpenROADWorker.active:
+                _dlg_call("warning", self, "Flow Already Running",
+                          f"A flow for a project named '{self.project_name}' is still running or stopping on this "
+                          "PDK. Wait until it has finished.")
+                return
+
             self.save_settings()
 
             clk_p = sanitized.get("clk_period")
@@ -3238,17 +3392,7 @@ class OpenROADViewerWidget(QWidget):
                 input_file_path=input_path
             )
 
-            # Clean console & stale checkpoints reset on full clean runs
-            self.log_console.clear()
-            if (target_stage == "all" or clean) and self.project_dir:
-                try:
-                    chk_dir = Path(self.project_dir) / "openroad_out" / plat / "checkpoints"
-                    if chk_dir.exists():
-                        for f_chk in chk_dir.glob("*"):
-                            f_chk.unlink(missing_ok=True)
-                    self.update_stage_pills()
-                except Exception:
-                    pass
+            self.clear_console_log()
 
             # Manage log file truncation vs append
             log_path = self.get_execution_log_path(plat)
@@ -3288,7 +3432,17 @@ class OpenROADViewerWidget(QWidget):
             self.worker.log_line.connect(self.append_log)
             self.worker.status_update.connect(self.update_status)
             self.worker.pipeline_finished.connect(lambda s, m, t=target_stage: self.on_flow_finished(s, m, t))
-            self.worker.start()
+            self.worker.harvesting.connect(lambda: self.btn_stop.setEnabled(False))
+            self.bridge.stop_requested = False
+            self.bridge.flow_process = None
+            worker = self.worker
+            OpenROADWorker.active[run_key] = worker
+
+            def forget():
+                worker.wait()
+                OpenROADWorker.active.pop(run_key, None)
+            worker.finished.connect(forget)
+            worker.start()
         except Exception as e:
             self.set_controls_enabled(True)
             self.progress_bar.setRange(0, 100)
@@ -3370,33 +3524,25 @@ class OpenROADViewerWidget(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100 if success else 0)
 
-        self.update_stage_pills()
+        self.refresh_metrics_and_views()
+        self.progress_bar.setValue(100 if success else 0)
         if success:
-            self.refresh_metrics_and_views()
             if target_stage in ("all", "finish"):
                 if hasattr(self, 'master_tabs'):
                     self.master_tabs.setCurrentWidget(self.master_tab_inspection)
                 if hasattr(self, 'inspection_tabs'):
                     self.inspection_tabs.setCurrentWidget(self.tab_layout)
-                completion_msg = "Physical design and layout generation completed successfully!\nLayout GDSII and reports have been generated."
-                try:
-                    if hasattr(self, 'bridge') and hasattr(self.bridge, 'get_signoff_metrics'):
-                        m = self.bridge.get_signoff_metrics(self.project_name, project_dir=self.project_dir, platform=self.current_platform())
-                        wns_raw = m.get("worst_slack_ns")
-                        if wns_raw is not None and str(wns_raw) not in ("N/A", ""):
-                            wns_val = float(wns_raw)
-                            if wns_val < 0:
-                                completion_msg += (
-                                    f"\n\nTiming Note: Layout is DRC-clean, but setup timing did not close "
-                                    f"(WNS = {wns_val:.2f} ns) at the requested clock period. "
-                                    "Increase Clock Period in Flow Setup if timing closure is required."
-                                )
-                except Exception:
-                    pass
-                _dlg_call("information", self, "OpenROAD Flow Complete", completion_msg)
+                completion_msg = "Layout generation finished. The GDSII layout and reports have been generated."
+                problems = self.bridge.signoff_problems(self.cached_metrics)
+                if problems:
+                    completion_msg += "\n\nThe layout still has problems:\n- " + "\n- ".join(problems)
+                _dlg_call("warning" if problems else "information", self, "OpenROAD Flow Complete", completion_msg)
             else:
                 self.status_bar.setText(f"Stage '{target_stage}' finished successfully.")
                 self.status_bar.setStyleSheet("color: #45c486; font-size: 13px; font-weight: bold;")
+        elif self.bridge.stop_requested:
+            self.status_bar.setText("Flow stopped.")
+            self.status_bar.setStyleSheet("color: #f59e0b; font-size: 13px; font-weight: bold;")
         else:
             self.status_bar.setText(f"Error in {target_stage}: {message}")
             self.status_bar.setStyleSheet("color: #ef4444; font-size: 13px; font-weight: bold;")
@@ -3539,8 +3685,12 @@ class OpenROADViewerWidget(QWidget):
         title_label.setStyleSheet("font-size: 15px; color: #f8fafc;")
         h_layout.addWidget(title_label)
         h_layout.addStretch()
-        badge = QLabel(f"{size_kb} KB | Signoff Valid")
-        badge.setStyleSheet("color: #45c486; font-weight: 600; font-size: 12px;")
+        problems = self.bridge.signoff_problems(self.cached_metrics)
+        badge = QLabel(f"{size_kb} KB | " + (
+            "Layout has problems" if problems
+            else "Routing DRC and timing clean" if "setup_slack" in self.cached_metrics else "Routing DRC clean"))
+        badge.setToolTip("\n".join(problems))
+        badge.setStyleSheet(f"color: {'#f59e0b' if problems else '#45c486'}; font-weight: 600; font-size: 12px;")
         h_layout.addWidget(badge)
         layout.addLayout(h_layout)
 
@@ -3661,6 +3811,10 @@ class OpenROADViewerDialog(QDialog):
         if hasattr(self, 'viewer') and hasattr(self.viewer, 'save_settings'):
             self.viewer.save_settings()
         super().closeEvent(event)
+
+    def reject(self):  # Escape
+        if self.viewer.prepare_to_close():
+            super().reject()
 
 
 if __name__ == "__main__":
