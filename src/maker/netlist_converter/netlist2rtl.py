@@ -14,15 +14,32 @@
 import os
 import sys
 import logging
+import hashlib
+import tempfile
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
+def _can_replace(path, checksum_prefix, body):
+    """True if we wrote this file and nobody has changed it since."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        first, _, rest = path.read_bytes().partition(b"\n")
+    except OSError:
+        return False
+    if first + b"\n" + rest == body:
+        return True  # written before there were checksums
+    return first == checksum_prefix + hashlib.sha256(rest).hexdigest().encode()
+
+
 class NetlistToRTL:
 
-    def __init__(self, cir_file, log_callback=None):
-
+    def __init__(self, cir_file, log_callback=None, period_ns=None):
         self.cir_file = cir_file
+        self.notes = []  # what the user should know
+        self.period_ns = period_ns  # clock period to use instead of the one in the netlist
         self.log_callback = log_callback
 
         # Handle both .cir and .cir.out inputs.
@@ -84,6 +101,42 @@ class NetlistToRTL:
 
         return cir_file  # let it fail later with a clear message
 
+    def _write_output(self, suffix, content, comment):
+        folder = Path(self.cir_out_file).parent
+        prefix = f"{comment} eSim Netlist-to-RTL SHA256: ".encode()
+        body = content.encode("utf-8")
+        data = prefix + hashlib.sha256(body).hexdigest().encode() + b"\n" + body
+        number = 0
+        protected = []
+        while True:
+            alternate = "" if not number else "_netlist" + (str(number) if number > 1 else "")
+            path = folder / (self.project_name + alternate + suffix)
+            try:
+                with path.open("xb") as f:
+                    f.write(data)
+                break
+            except FileExistsError:
+                if _can_replace(path, prefix, body):
+                    # Replace the file itself so aliases such as hard links stay untouched.
+                    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+                        temporary = Path(f.name)
+                        try:
+                            f.write(data)
+                            f.close()
+                            temporary.chmod(path.stat().st_mode & 0o777)
+                            temporary.replace(path)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                    break
+                protected.append(str(path))
+            number += 1
+
+        if protected:
+            note = f"Kept your own {', '.join(protected)}. The converted file is {path}"
+            self.notes.append(note)
+            self._log(note, "WARN")
+        return str(path)
+
     def convert(self):
         """Convert the XSPICE netlist to synthesizable Verilog.
 
@@ -140,38 +193,12 @@ class NetlistToRTL:
                 self._log(f"    - {gc.name}: net={gc.target_net}, /={gc.divide_by} (from {gc.master_port})")
 
         verilog = emit_verilog(circuit)
-        sdc = emit_sdc(circuit)
+        sdc = emit_sdc(circuit, self.period_ns)
         tb = emit_testbench(circuit, parsed)
 
-        # Write output alongside the input file
-        project_dir = os.path.dirname(self.cir_out_file)
-
-        output_file = os.path.join(
-            project_dir,
-            self.project_name + ".v"
-        )
-
-        sdc_file = os.path.join(
-            project_dir,
-            self.project_name + ".sdc"
-        )
-
-        tb_file = os.path.join(
-            project_dir,
-            self.project_name + "_tb.v"
-        )
-
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(verilog)
-
-        with open(sdc_file, "w", encoding="utf-8") as f:
-            f.write(sdc)
-
-        with open(tb_file, "w", encoding="utf-8") as f:
-            f.write(tb)
-
-        self.tb_file = tb_file
-        self.sdc_file = sdc_file
+        output_file = self._write_output(".v", verilog, "//")
+        self.sdc_file = self._write_output(".sdc", sdc, "#")
+        self.tb_file = self._write_output("_tb.v", tb, "//")
         return output_file
 
 

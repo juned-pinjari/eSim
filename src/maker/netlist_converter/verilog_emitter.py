@@ -20,6 +20,11 @@ Produces synthesizable Verilog:
 - Sequential elements → behavioral ``always`` blocks (``d_jkff``, etc.)
 """
 
+try:
+    from .custom_verilog import renamed_code
+except ImportError:
+    from custom_verilog import renamed_code
+
 
 def emit_verilog(circuit):
     """Generate a Verilog module string from a DigitalCircuit.
@@ -102,8 +107,18 @@ def emit_verilog(circuit):
         lines.append("")
 
     # ── Gate instantiations / behavioral blocks ───────────────────
+    sources = []  # code of each custom Verilog file, once
     for gate in circuit.gates:
-        if gate.pin_map is not None:
+        if gate.block is not None:
+            if gate.block.code not in sources:
+                sources.append(gate.block.code)
+            prefix = _block_prefix(circuit, sources.index(gate.block.code))
+            pins = ", ".join(
+                f".{port}({nets[0] if len(nets) == 1 else '{' + ', '.join(nets) + '}'})"
+                for port, nets in gate.connections
+            )
+            lines.append(f"{prefix}{gate.block.module} {gate.inst_name} ({pins});")
+        elif gate.pin_map is not None:
             # Sequential element — emit behavioral always block
             block = _emit_sequential(gate)
             if block:
@@ -131,7 +146,17 @@ def emit_verilog(circuit):
     lines.append("endmodule")
     lines.append("")
 
+    for number, code in enumerate(sources):
+        block = next(gate.block for gate in circuit.gates if gate.block is not None and gate.block.code == code)
+        lines.append(f"// Custom block '{block.module}'")
+        lines.append(renamed_code(block, _block_prefix(circuit, number)))
+        lines.append("")
+
     return "\n".join(lines)
+
+
+def _block_prefix(circuit, number):
+    return f"{circuit.module_name}_{number or ''}{'_' if number else ''}"
 
 
 # ── Combinational Emission ────────────────────────────────────────
@@ -166,6 +191,13 @@ def _emit_combinational(gate):
         inp = gate.inputs[0]
         enable = gate.inputs[1]
         return f"{gate_type} {gate.inst_name} ({output}, {inp}, {enable});"
+
+    if gate_type == "pulled":
+        # Tri-state buffers with a pull-up or pull-down on their common net
+        *drivers, value = gate.inputs
+        for data, enable in reversed(list(zip(drivers[::2], drivers[1::2]))):
+            value = f"{enable} ? {data} : {value}"
+        return f"assign {gate.outputs[0]} = {value};"
 
     return f"// WARNING: unhandled combinational gate type: {gate_type}"
 

@@ -20,37 +20,37 @@ Generates timing constraints for the OpenROAD flow:
 - Default input/output delays relative to the clock
 """
 
+import math
+
 # Default clock period (ns) when the netlist does not specify one
 # or for virtual clocks on combinational-only circuits.
 _DEFAULT_PERIOD_NS = 10.0
 
 
 def _seconds_to_ns(value_seconds):
-    """Convert a value in seconds to nanoseconds.
-
-    eSim pulse parameters are in seconds (e.g. ``40`` for 40s in SPICE
-    simulation time).  However, synthesis flows use nanoseconds.
-
-    If the value is unreasonably large (> 1 second), it is likely
-    expressed in raw SPICE simulation seconds and should be treated
-    as a direct nanosecond value scaled by 1e9.
-    """
-    if value_seconds is None:
+    """A period above 1 ms only suits a SPICE simulation, not a chip, so it gives the default."""
+    if value_seconds is None or value_seconds > 1e-3:
         return _DEFAULT_PERIOD_NS
-    ns = value_seconds * 1e9
-    if ns > 1e6:
-        # Likely expressed in SPICE sim-time units, not SI seconds.
-        # Fall back to a reasonable default.
-        return _DEFAULT_PERIOD_NS
-    return ns
+    return value_seconds * 1e9
 
 
-def emit_sdc(circuit):
+def _format_ns(value):
+    rounded = f"{value:.2f}"
+    return rounded if math.isclose(value, float(rounded), rel_tol=1e-12) else f"{value:.12g}"
+
+
+def _port_expr(port):
+    return "{" + port + "}" if "[" in port else port
+
+
+def emit_sdc(circuit, period_ns=None):
     """Generate an SDC constraints string from a DigitalCircuit.
 
     Parameters
     ----------
     circuit : circuit_graph.DigitalCircuit
+    period_ns : float, optional
+        Period of every clock. The periods of the netlist are used if it is not given.
 
     Returns
     -------
@@ -65,24 +65,27 @@ def emit_sdc(circuit):
     lines.append("")
 
     clock_name = "core_clk"
+    default_ns = period_ns or _DEFAULT_PERIOD_NS
+
+    def clock_ns(value_seconds):
+        return period_ns or _seconds_to_ns(value_seconds)
 
     if circuit.clock_net and circuit.clock_period is not None:
         # ── Real clock detected from pulse source ─────────────────
-        period_ns = _seconds_to_ns(circuit.clock_period)
         lines.append(f"# Clock detected from pulse voltage source")
         lines.append(
-            f"create_clock [get_ports {circuit.clock_net}]"
+            f"create_clock [get_ports {_port_expr(circuit.clock_net)}]"
             f" -name {clock_name}"
-            f" -period {period_ns:.2f}"
+            f" -period {_format_ns(clock_ns(circuit.clock_period))}"
         )
     elif circuit.clock_net:
         # Clock port found but no period extracted
         lines.append(f"# Clock port detected but period unknown; "
-                     f"using default {_DEFAULT_PERIOD_NS} ns")
+                     f"using {default_ns:g} ns")
         lines.append(
-            f"create_clock [get_ports {circuit.clock_net}]"
+            f"create_clock [get_ports {_port_expr(circuit.clock_net)}]"
             f" -name {clock_name}"
-            f" -period {_DEFAULT_PERIOD_NS:.2f}"
+            f" -period {_format_ns(default_ns)}"
         )
     else:
         # ── No clock: combinational-only circuit ──────────────────
@@ -91,10 +94,20 @@ def emit_sdc(circuit):
         lines.append("# Using a virtual clock for timing analysis.")
         lines.append(
             f"create_clock -name {clock_name}"
-            f" -period {_DEFAULT_PERIOD_NS:.2f}"
+            f" -period {_format_ns(default_ns)}"
         )
 
     lines.append("")
+
+    # A netlist can have several clock inputs, e.g. the two halves of a 74LS93
+    other_clocks = getattr(circuit, "other_clocks", []) or []
+    if circuit.clock_net:
+        for port in other_clocks:
+            port_ns = clock_ns(circuit.clock_periods.get(port, circuit.clock_period))
+            lines.append(f"create_clock [get_ports {_port_expr(port)}]"
+                         f" -name {_port_expr(port if port != clock_name else port + '_2')} -period {_format_ns(port_ns)}")
+        if other_clocks:
+            lines.append("")
 
     # ── Generated Clocks (Ripple / Derived Clocks) ────────────────
     gen_clocks = getattr(circuit, "generated_clocks", []) or []
@@ -106,23 +119,31 @@ def emit_sdc(circuit):
             lines.append(
                 f"# Derived clock on '{gc.target_net}' (/ {gc.divide_by} from '{gc.master_port}')"
             )
-            lines.append(
-                f"create_generated_clock -name {gc.name}"
-                f" -source [get_ports {gc.master_port}]"
-                f" -divide_by {gc.divide_by}"
-                f" [get_nets {gc.target_net}]"
-            )
+            # OpenSTA wants the pin that drives the clock, not the net. Synthesis renames most
+            # nets, but Yosys names a flip-flop after its register ("q$_DFF_P_"). An error here
+            # would stop the flow, so the clock is only created when the pin exists.
+            lines.extend([
+                f"set clock_cells [get_cells -quiet {{{gc.driver_register}$*}}]",
+                "set clock_pins {}",
+                "if {[llength $clock_cells] > 0} {",
+                "    set clock_pins [get_pins -of_objects $clock_cells -filter direction==output]",
+                "}",
+                "if {[llength $clock_pins] > 0} {",
+                f"    create_generated_clock -name {gc.name}"
+                f" -source [get_ports {_port_expr(gc.master_port)}]"
+                f" -divide_by {gc.divide_by} $clock_pins",
+                "} else {",
+                f'    puts "Warning: no driver found for the derived clock on {gc.target_net}; its logic is not timed."',
+                "}",
+            ])
         lines.append("")
 
     # ── Input/output delays ───────────────────────────────────────
     # Use 20% of clock period as a conservative default delay.
-    if circuit.clock_period is not None:
-        delay = _seconds_to_ns(circuit.clock_period) * 0.2
-    else:
-        delay = _DEFAULT_PERIOD_NS * 0.2
+    delay = clock_ns(circuit.clock_period) * 0.2
 
     # Collect non-clock input port names
-    clock_ports = {circuit.clock_net} if circuit.clock_net else set()
+    clock_ports = {circuit.clock_net, *other_clocks} if circuit.clock_net else set()
     for gc in gen_clocks:
         if gc.master_port:
             clock_ports.add(gc.master_port)
@@ -133,14 +154,18 @@ def emit_sdc(circuit):
         if port.name in clock_ports:
             continue  # don't constrain clock against itself
         if port.direction == "input":
-            input_ports.append(port.name)
+            bits = [f"{port.name}[{idx}]" for idx in port.bit_map]
+            if clock_ports.intersection(bits):
+                input_ports.extend(bit for bit in bits if bit not in clock_ports)
+            else:
+                input_ports.append(port.name)
         elif port.direction == "output":
             output_ports.append(port.name)
 
     if input_ports:
         ports_str = " ".join(input_ports)
         lines.append(
-            f"set_input_delay {delay:.2f}"
+            f"set_input_delay {_format_ns(delay)}"
             f" -clock {clock_name}"
             f" [get_ports {{{ports_str}}}]"
         )
@@ -148,7 +173,7 @@ def emit_sdc(circuit):
     if output_ports:
         ports_str = " ".join(output_ports)
         lines.append(
-            f"set_output_delay {delay:.2f}"
+            f"set_output_delay {_format_ns(delay)}"
             f" -clock {clock_name}"
             f" [get_ports {{{ports_str}}}]"
         )

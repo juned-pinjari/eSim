@@ -78,6 +78,13 @@ SEQUENTIAL_ELEMENTS = {
 }
 
 
+# ── Constant drivers ───────────────────────────────────────────────
+TIE_CELLS = {
+    "d_pullup": "1'b1",
+    "d_pulldown": "1'b0",
+}
+
+
 # ── Bridge models (I/O boundary markers) ───────────────────────────
 BRIDGE_MODELS = {
     "adc_bridge": {"role": "input_boundary"},

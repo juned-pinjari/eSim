@@ -25,6 +25,8 @@ This module handles:
 - Comments (``*``) — eSim metadata comments are parsed for port hints
 """
 
+import functools
+import itertools
 import os
 import sys
 import re
@@ -43,6 +45,7 @@ class ModelDef:
     name: str
     model_type: str
     params: dict = field(default_factory=dict)
+    source_dir: str = ""  # folder of the file with the .model line
 
 
 @dataclass
@@ -91,6 +94,8 @@ class SubCircuit:
     models: dict = field(default_factory=dict)
     includes: list = field(default_factory=list)
     subckt_instances: list = field(default_factory=list)
+    voltage_sources: list = field(default_factory=list)
+    analog_parts: dict = field(default_factory=dict)  # name → nets
 
 
 @dataclass
@@ -104,9 +109,17 @@ class ParsedNetlist:
     subckt_instances: list = field(default_factory=list) # x-lines
     subcircuits: dict = field(default_factory=dict)       # name → SubCircuit
     comments: list = field(default_factory=list)          # eSim metadata
+    source_dir: str = ""                                  # folder of the netlist
 
 
 # ── Tokenizer Helpers ──────────────────────────────────────────────
+
+def _number_unconnected(name, nets):
+    """Give each unconnected pin ("?" in eSim netlists) its own net. Dropping it would shift
+    the pins after it."""
+    numbers = itertools.count(1)
+    return [f"__nc_{name}_{next(numbers)}" if net == "?" else net for net in nets]
+
 
 def _tokenize_a_line(tokens):
     """Parse the port section of an a-line into groups.
@@ -121,49 +134,35 @@ def _tokenize_a_line(tokens):
     """
     inst_name = tokens[0]
     model_name = tokens[-1]
-    port_tokens = tokens[1:-1]
+    port_tokens = re.findall(r"[^\s\[\]]+(?:\[\d+\])*|\[\d+\]|[\[\]]",
+                             " ".join(tokens[1:-1]))
 
     groups = []
     current_vector = None
 
     for tok in port_tokens:
         if tok == "[":
+            if current_vector:
+                groups.append(current_vector)
             current_vector = []
         elif tok == "]":
             if current_vector is not None:
                 groups.append(current_vector)
                 current_vector = None
-        elif tok.startswith("[") and tok.endswith("]"):
-            # Single token like [net]
-            inner = tok[1:-1]
-            if inner:
-                groups.append([inner])
-        elif tok.startswith("["):
-            current_vector = [tok[1:]]
-        elif tok.endswith("]"):
-            if current_vector is not None:
-                val = tok[:-1]
-                if val:
-                    current_vector.append(val)
-                groups.append(current_vector)
-                current_vector = None
-            else:
-                val = tok[:-1]
-                if val:
-                    groups.append([val])
+        elif current_vector is not None:
+            current_vector.append(tok)
         else:
-            if current_vector is not None:
-                current_vector.append(tok)
-            else:
-                groups.append([tok])
+            groups.append([tok[1:-1] if tok.startswith("[") else tok])
+    if current_vector:
+        groups.append(current_vector)
 
-    # Disambiguate unconnected terminals '?' so each gets a distinct net
+    # Disambiguate unconnected terminals ("?", "null") so each gets a distinct net
     nc_count = 0
     resolved_groups = []
     for grp in groups:
         resolved_grp = []
         for net in grp:
-            if net == "?":
+            if net == "?" or net.lower() == "null":
                 nc_count += 1
                 resolved_grp.append(f"__nc_{inst_name}_{nc_count}")
             else:
@@ -206,32 +205,48 @@ def _parse_voltage_source(tokens, full_line):
     pulse_match = re.search(r'pulse\s*\(([^)]+)\)', rest, re.IGNORECASE)
     if pulse_match:
         vs.is_pulse = True
-        vs.pulse_params = pulse_match.group(1).split()
+        vs.pulse_params = re.split(r"[\s,]+", pulse_match.group(1).strip())
         return vs
 
     # Check for dc value
     dc_match = re.search(r'dc\s+([^\s]+)', rest, re.IGNORECASE)
     if dc_match:
-        try:
-            vs.dc_value = float(dc_match.group(1))
-        except ValueError:
-            pass
+        vs.dc_value = _parse_level(dc_match.group(1))
         return vs
 
     # Bare number after gnd (e.g., "v5 net gnd 0")
     remaining = tokens[3:]
     if remaining:
-        try:
-            vs.dc_value = float(remaining[0])
-        except ValueError:
-            pass
+        vs.dc_value = _parse_level(remaining[0])
 
     return vs
 
 
+_SPICE_NUMBER = r"([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(meg|[fpmunkg])?"
+_SPICE_SCALE = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3,
+                "k": 1e3, "meg": 1e6, "g": 1e9}
+
+
+def _parse_value(text, unit):
+    value = re.fullmatch(_SPICE_NUMBER + unit, text.lower())
+    if value is None:
+        return None
+    return float(value.group(1)) * _SPICE_SCALE.get(value.group(2), 1)
+
+
+def _parse_level(text):
+    """Return the volts of a SPICE value such as 5, 5v, 3.3V or 1800m, or None."""
+    return _parse_value(text, r"[a-z]*")
+
+
+def parse_time(text):
+    """Return a SPICE time in seconds, or None for an invalid value."""
+    return _parse_value(text, "s?")
+
+
 # ── Main Parser ────────────────────────────────────────────────────
 
-def parse_lines(lines):
+def parse_lines(lines, ports=()):
     """Parse a list of SPICE lines into structured components.
 
     Returns ``(instances, models, voltage_sources, subckt_instances,
@@ -269,6 +284,10 @@ def parse_lines(lines):
     comments = []
     subcircuits = {}
     title = ""
+    net_names = {port.lower(): port for port in reversed(ports)}
+
+    def net_name(net):
+        return net_names.setdefault(net.lower(), net)
 
     in_control = False
     in_subckt = False
@@ -328,17 +347,19 @@ def parse_lines(lines):
         if line.lower().startswith(".subckt"):
             tokens = line.split()
             subckt_name = tokens[1]
-            # Filter out '?' (eSim placeholder for unconnected ports)
-            subckt_ports = [t for t in tokens[2:] if t != '?']
+            subckt_ports = _number_unconnected("port", tokens[2:])
             in_subckt = True
             i += 1
             continue
 
         # .include
         if line.lower().startswith(".include"):
-            tokens = line.split()
-            if len(tokens) >= 2:
-                includes.append(tokens[1])
+            path = line[len(".include"):].strip()
+            quoted = re.match(r"""(["'])(.+?)\1""", path)
+            if quoted:
+                includes.append(quoted.group(2))
+            elif path:
+                includes.append(path.split()[0])
             i += 1
             continue
 
@@ -361,7 +382,7 @@ def parse_lines(lines):
             inst_name, port_groups, model_name = _tokenize_a_line(tokens)
             inst = Instance(
                 name=inst_name,
-                port_groups=port_groups,
+                port_groups=[[net_name(net) for net in group] for group in port_groups],
                 model_name=model_name,
             )
             instances.append(inst)
@@ -370,8 +391,7 @@ def parse_lines(lines):
 
         # x-line (subcircuit instance: x1, x_fa0, xsc1, XSUB, etc.)
         if re.match(r'^x\w*', lead) and len(tokens) >= 2:
-            # Filter out '?' (eSim placeholder for unconnected ports)
-            nets = [t for t in tokens[1:-1] if t != '?']
+            nets = [net_name(net) for net in _number_unconnected(tokens[0], tokens[1:-1])]
             si = SubcktInstance(
                 name=tokens[0],
                 nets=nets,
@@ -396,6 +416,10 @@ def parse_lines(lines):
 
         # Skip: r-lines, .tran, .ac, and other directives
         i += 1
+
+    for source in voltage_sources:
+        source.net_plus = net_name(source.net_plus)
+        source.net_minus = net_name(source.net_minus)
 
     return (instances, models, voltage_sources, subckt_instances,
             includes, comments, subcircuits, title)
@@ -432,7 +456,7 @@ def _parse_model_line(line):
 def _parse_subckt_block(name, ports, lines):
     """Parse lines inside a .subckt block into a SubCircuit."""
     (instances, models, voltage_sources, subckt_instances,
-     includes, comments, nested_subckts, _) = parse_lines(lines)
+     includes, comments, nested_subckts, _) = parse_lines(lines, ports)
 
     return SubCircuit(
         name=name,
@@ -441,7 +465,22 @@ def _parse_subckt_block(name, ports, lines):
         models=models,
         includes=includes,
         subckt_instances=subckt_instances,
+        voltage_sources=voltage_sources,
+        analog_parts=_analog_parts(lines),
     )
+
+
+def _analog_parts(lines):
+    """Return {name: nets} of the R, C, transistor and other analog device lines."""
+    parts, in_control = {}, False
+    for line in lines:
+        tokens = line.split()
+        lead = tokens[0].lower() if tokens else ""
+        if lead in (".control", ".endc"):
+            in_control = lead == ".control"
+        elif not in_control and len(tokens) >= 4 and re.match(r"[b-uwyz]\w*$", lead):
+            parts[tokens[0]] = tokens[1:-1]
+    return parts
 
 
 # ── Public API ─────────────────────────────────────────────────────
@@ -500,6 +539,17 @@ def _get_default_search_paths(*seed_paths):
     return paths
 
 
+@functools.lru_cache(maxsize=None)
+def _file_index(folder):
+    """Map each file name below a folder to its first path. The eSim library is large, so it is
+    read once per netlist; parse_file() clears this so that the next one sees new files."""
+    index = {}
+    for root, _, files in os.walk(folder):
+        for name in files:
+            index.setdefault(name, os.path.abspath(os.path.join(root, name)))
+    return index
+
+
 def _find_include_file(inc_file, search_paths):
     """Locate an include file across a sequence of search paths.
 
@@ -529,13 +579,10 @@ def _find_include_file(inc_file, search_paths):
         cand = os.path.join(sp, inc_base, inc_name)
         if os.path.isfile(cand):
             return os.path.abspath(cand)
-        # 4. Recursive search within search path
-        try:
-            for root, _, files in os.walk(sp):
-                if inc_name in files:
-                    return os.path.abspath(os.path.join(root, inc_name))
-        except Exception:
-            pass
+        # 4. Anywhere below the search path
+        found = _file_index(sp).get(inc_name)
+        if found:
+            return found
 
     return None
 
@@ -551,6 +598,7 @@ def parse_file(filepath, search_paths=None):
     base_dir = os.path.dirname(filepath)
 
     if search_paths is None:
+        _file_index.cache_clear()
         search_paths = []
     else:
         search_paths = list(search_paths)
@@ -568,6 +616,9 @@ def parse_file(filepath, search_paths=None):
 
     (instances, models, voltage_sources, subckt_instances,
      includes, comments, subcircuits, title) = parse_lines(lines)
+    for owner in [models, *(sub.models for sub in subcircuits.values())]:
+        for model in owner.values():
+            model.source_dir = base_dir
 
     # Resolve top-level includes: parse .sub files
     for inc_file in includes:
@@ -578,6 +629,7 @@ def parse_file(filepath, search_paths=None):
             sub_netlist = parse_file(inc_path, search_paths=child_paths)
             # Merge subcircuits from included files
             subcircuits.update(sub_netlist.subcircuits)
+            _add_file_name_alias(subcircuits, sub_netlist, inc_path)
         else:
             logger.warning(f"Could not resolve include file '{inc_file}' in search paths: {search_paths}")
 
@@ -595,6 +647,7 @@ def parse_file(filepath, search_paths=None):
         subckt_instances=subckt_instances,
         subcircuits=subcircuits,
         comments=comments,
+        source_dir=base_dir,
     )
 
 
@@ -628,6 +681,16 @@ def parse_string(text, search_paths=None):
 
 
 
+def _add_file_name_alias(subcircuits, included, path):
+    """A schematic calls a subcircuit by its file name. After a rename the name inside the file
+    can still be the old one, e.g. SR_FF in SR_FF1.sub."""
+    name = os.path.splitext(os.path.basename(path))[0]
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        inside = re.findall(r"^\s*\.subckt\s+(\S+)", f.read(), re.IGNORECASE | re.MULTILINE)
+    if name not in subcircuits and len(inside) == 1 and inside[0] in included.subcircuits:
+        subcircuits[name] = included.subcircuits[inside[0]]
+
+
 def _resolve_subckt_includes(subcircuits, search_paths):
     """Resolve .include directives inside subcircuit definitions.
 
@@ -653,6 +716,7 @@ def _resolve_subckt_includes(subcircuits, search_paths):
                     for sc_name, sc_def in sub_netlist.subcircuits.items():
                         if sc_name not in subcircuits:
                             subcircuits[sc_name] = sc_def
+                    _add_file_name_alias(subcircuits, sub_netlist, inc_path)
                 else:
                     logger.warning(f"Subcircuit '{name}' could not resolve include '{inc_file}'")
 

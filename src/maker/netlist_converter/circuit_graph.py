@@ -20,13 +20,19 @@ by tracing ``adc_bridge`` and ``dac_bridge`` instances, then classifies
 every net as an input port, output port, or internal wire.
 """
 
+import itertools
+import math
 import re
 from dataclasses import dataclass, field
 
 try:
     from . import xspice_primitives as xp
+    from .custom_verilog import find_block
+    from .spice_parser import parse_time
 except ImportError:
     import xspice_primitives as xp
+    from custom_verilog import find_block
+    from spice_parser import parse_time
 
 
 # ── Data Structures ────────────────────────────────────────────────
@@ -43,6 +49,7 @@ class PortInfo:
     bus_msb: int = 0         # MSB index (e.g. 31)
     bus_lsb: int = 0         # LSB index (e.g. 0)
     bit_map: dict = field(default_factory=dict)  # index -> legalized scalar net
+    bit_nets: dict = field(default_factory=dict)  # index -> net in the netlist
 
 
 @dataclass
@@ -63,6 +70,8 @@ class GateInstance:
     inputs: list            # list of net names (legalized)
     outputs: list           # list of net names (legalized)
     pin_map: dict = None    # pin_name → legalized net (sequential only)
+    block: object = None    # custom_verilog.VerilogBlock of a custom block
+    connections: list = None  # custom block: (port name, [nets, highest bit first])
 
 
 @dataclass
@@ -75,6 +84,7 @@ class GeneratedClockInfo:
     divide_by: int = 2      # Frequency division factor relative to master clock
     driver_gate: str = None # Driving gate instance name
     driver_pin: str = "q"   # "q" or "qbar"
+    driver_register: str = None  # Verilog register behind the clock
 
 
 @dataclass
@@ -90,6 +100,8 @@ class DigitalCircuit:
     needs_escape: bool = False  # whether the module name requires a Verilog escape sequence
     generated_clocks: list = field(default_factory=list)  # list of GeneratedClockInfo
     macro_instances: list = field(default_factory=list)   # list of MacroInstance
+    other_clocks: list = field(default_factory=list)  # further input ports that clock flip-flops
+    clock_periods: dict = field(default_factory=dict)  # input clock port -> seconds
 
 
 # ── Identifier Legalization ────────────────────────────────────────
@@ -119,27 +131,45 @@ def legalize_name(spice_name):
     return name
 
 
+def _unique_name(base, used):
+    name, number = base, 1
+    while name in used:
+        number += 1
+        name = f"{base}_{number}"
+    used.add(name)
+    return name
+
+
 # ── Subcircuit Flattening ──────────────────────────────────────────
 
-def _remap_net(net, port_map, prefix):
+def _remap_net(net, port_map, prefix, used):
     """Substitute a net name using a port map, or prefix it if internal.
 
     If *net* is a formal port of a subcircuit, replace it with the
     actual net from the parent.  Otherwise, prefix it to avoid aliasing.
     """
-    if net in port_map:
-        return port_map[net]
-    if net.lower() in ("gnd", "0", "vcc"):
+    key = net.lower()
+    if key in ("gnd", "0"):
+        return net  # ground everywhere, even as a pin name
+    if key not in port_map and key == "vcc":
         return net
-    return f"{prefix}_{net}"
+    if key not in port_map:
+        port_map[key] = _unique_name(f"{prefix}_{net}", used)
+    return port_map[key]
 
 
-def _remap_port_groups(groups, port_map, prefix):
+def _remap_port_groups(groups, port_map, prefix, used):
     """Apply port mapping or prefixing to every net in port groups."""
     return [
-        [_remap_net(n, port_map, prefix) for n in group]
+        [_remap_net(n, port_map, prefix, used) for n in group]
         for group in groups
     ]
+
+
+class IncompleteNetlistError(ValueError):
+    """Part of the netlist cannot be converted, so the Verilog would silently lack logic."""
+
+    incomplete_netlist = True
 
 
 def _is_flattenable_subcircuit(subckt, all_subcircuits, top_models, visited=None):
@@ -167,6 +197,8 @@ def _is_flattenable_subcircuit(subckt, all_subcircuits, top_models, visited=None
         m = all_known_models.get(inst.model_name)
         if m and (xp.is_digital_gate(m.model_type) or xp.is_bridge(m.model_type)):
             return True
+        if m and "instance_id" in m.params:  # the user's own Verilog block, made with NgVeri
+            return True
         if xp.is_digital_gate(inst.model_name):
             return True
 
@@ -178,8 +210,65 @@ def _is_flattenable_subcircuit(subckt, all_subcircuits, top_models, visited=None
     return False
 
 
+def _check_pins(instance, subckt):
+    # ".subckt inv a y params: v=1" has two pins
+    def pins(names):
+        return sum(1 for _ in itertools.takewhile(lambda n: "=" not in n and n.lower() != "params:", names))
+
+    nets, ports = pins(instance.nets), pins(subckt.ports)
+    if nets != ports:
+        raise IncompleteNetlistError(
+            f"'{instance.name}' connects {nets} nets to subcircuit '{subckt.name}', which has {ports} pins."
+        )
+
+
+def _inner_constants(subckt, port_map, prefix, used):
+    """Return {analog net: constant} for the voltage sources inside a subcircuit.
+
+    Raises IncompleteNetlistError when analog parts take part in the logic, because the Verilog
+    would be without them."""
+    active = [name for name in subckt.analog_parts if name[0].lower() not in "rc"]
+    if active:
+        raise IncompleteNetlistError(
+            f"Subcircuit '{subckt.name}' has analog parts between its gates: {', '.join(active[:5])}"
+            f"{' ...' if len(active) > 5 else ''}. They have no digital logic equivalent."
+        )
+
+    if not subckt.instances and not subckt.subckt_instances:
+        raise IncompleteNetlistError(f"Subcircuit '{subckt.name}' has no digital logic inside.")
+
+    constants, driven = {}, set(subckt.ports)
+    for source in subckt.voltage_sources:
+        if not source.is_pulse and source.dc_value is not None and source.net_minus.lower() in ("0", "gnd"):
+            constants[source.net_plus] = "1'b1" if source.dc_value > 0 else "1'b0"
+    bridges = [
+        (subckt.models[inst.model_name].model_type, inst.port_groups) for inst in subckt.instances
+        if inst.model_name in subckt.models and xp.is_bridge(subckt.models[inst.model_name].model_type)
+    ]
+    for kind, groups in bridges:
+        if kind == "dac_bridge":
+            driven.update(net for group in groups[1:2] for net in group)
+    for nested in subckt.subckt_instances:
+        driven.update(nested.nets)
+    connections = [net for inst in subckt.instances for group in inst.port_groups for net in group]
+    connections += [*subckt.ports, *(net for nested in subckt.subckt_instances for net in nested.nets)]
+    analog = {net.lower() for nets in subckt.analog_parts.values() for net in nets}
+    analog.update(source.net_plus.lower() for source in subckt.voltage_sources)
+    for kind, groups in bridges:
+        for net, digital in zip(*groups[:2]) if kind == "adc_bridge" else ():
+            if net in constants or net in driven or connections.count(digital) < 2:
+                continue
+            if net.lower() in analog:
+                raise IncompleteNetlistError(
+                    f"Subcircuit '{subckt.name}' takes a logic level from the analog net '{net}'. "
+                    "It has no digital logic equivalent."
+                )
+            constants[net] = "1'b0"  # nothing connected
+    return {_remap_net(net, port_map, prefix, used): value for net, value in constants.items()}
+
+
 def _flatten_subckt(subckt, port_map, prefix, out_instances, out_models,
-                    all_subcircuits):
+                    all_subcircuits, out_constants, used):
     """Inline a subcircuit's instances into the parent netlist.
 
     Parameters
@@ -195,7 +284,10 @@ def _flatten_subckt(subckt, port_map, prefix, out_instances, out_models,
         Accumulator for model definitions.
     all_subcircuits : dict
         All known subcircuit definitions (for recursive flattening).
+    out_constants : dict
+        Accumulator for analog nets with a fixed level.
     """
+    out_constants.update(_inner_constants(subckt, port_map, prefix, used))
     try:
         from .spice_parser import Instance, ModelDef
     except ImportError:
@@ -211,11 +303,12 @@ def _flatten_subckt(subckt, port_map, prefix, out_instances, out_models,
             name=new_name,
             model_type=model_def.model_type,
             params=model_def.params,
+            source_dir=model_def.source_dir,
         )
 
     # Inline a-instances with net substitution and model name remapping
     for inst in subckt.instances:
-        remapped_groups = _remap_port_groups(inst.port_groups, port_map, prefix)
+        remapped_groups = _remap_port_groups(inst.port_groups, port_map, prefix, used)
         remapped_model = model_name_map.get(inst.model_name, inst.model_name)
         new_inst = Instance(
             name=f"{prefix}_{inst.name}",
@@ -228,62 +321,65 @@ def _flatten_subckt(subckt, port_map, prefix, out_instances, out_models,
     for nested_si in subckt.subckt_instances:
         nested_subckt = all_subcircuits.get(nested_si.subckt_name)
         if nested_subckt is None:
-            continue
+            raise IncompleteNetlistError(
+                f"Subcircuit '{nested_si.subckt_name}' (used by '{subckt.name}') was not found. "
+                "Add its .sub file to the project or the eSim subcircuit library."
+            )
+        _check_pins(nested_si, nested_subckt)
 
         # Build nested port map: nested formal → parent actual
         nested_port_map = {}
         for formal, net in zip(nested_subckt.ports, nested_si.nets):
             # The net from the nested x-line may itself be a formal
             # port of the current subcircuit — resolve through port_map
-            nested_port_map[formal] = _remap_net(net, port_map, prefix)
+            nested_port_map.setdefault(formal.lower(), _remap_net(net, port_map, prefix, used))
 
         _flatten_subckt(
             nested_subckt, nested_port_map,
             f"{prefix}_{nested_si.name}",
-            out_instances, out_models, all_subcircuits,
+            out_instances, out_models, all_subcircuits, out_constants, used,
         )
 
 
-def _group_ports_into_buses(ports_list):
+def _group_ports_into_buses(ports_list, used=None):
     """Consolidates scalar indexed ports (e.g. data[0]..data[31], data<0>..data<31>, or data_0_..data_31_)
     into multi-bit vector bus PortInfo instances ([31:0] data).
     Preserves scalar ports for non-indexed signals and bare alphanumerics (e.g. a0..a3).
     """
     vec_re = re.compile(r'^(.+?)(?:\[(\d+)\]|<(\d+)>|_(\d+)_)$')
 
-    indexed_groups = {}  # (stem, direction) -> list of (index, PortInfo)
+    if used is None:
+        used = {p.name for p in ports_list}
+    indexed_groups = {}  # (raw stem, direction) -> {index: PortInfo}
     first_seen_pos = {}  # (stem, direction) -> int (first index in ports_list)
     standalone = {}      # int -> PortInfo
 
     for i, p in enumerate(ports_list):
-        raw = p.spice_analog_net or p.name
-        matched = False
-        if '[' in raw or '<' in raw or (p.name.endswith('_') and re.search(r'_\d+_$', p.name)):
-            m = vec_re.match(raw) or vec_re.match(p.name)
-            if m:
-                stem = m.group(1)
-                idx_str = m.group(2) or m.group(3) or m.group(4)
-                idx = int(idx_str)
-                key = (legalize_name(stem), p.direction)
-                if key not in indexed_groups:
-                    indexed_groups[key] = []
-                    first_seen_pos[key] = i
-                indexed_groups[key].append((idx, p))
-                matched = True
-        if not matched:
+        m = vec_re.match(p.spice_analog_net or p.name)
+        if not m:
             standalone[i] = p
+            continue
+        stem = m.group(1)
+        idx = int(m.group(2) or m.group(3) or m.group(4))
+        key = (stem.lower(), p.direction)
+        items = indexed_groups.setdefault(key, {})
+        if idx in items:
+            standalone[i] = p  # e.g. d[0] and d<0> are distinct nets
+        else:
+            first_seen_pos.setdefault(key, (i, stem))
+            items[idx] = p
 
     slots = {}
     for pos, p in standalone.items():
         slots[pos] = p
 
     for key, items in indexed_groups.items():
-        stem, direction = key
-        pos = first_seen_pos[key]
+        _, direction = key
+        pos, stem = first_seen_pos[key]
         if len(items) > 1:
-            indices = [it[0] for it in items]
-            min_i, max_i = min(indices), max(indices)
-            bit_map = {it[0]: it[1].name for it in items}
+            stem = _unique_name(legalize_name(stem), used)
+            min_i, max_i = min(items), max(items)
+            bit_map = {idx: p.name for idx, p in items.items()}
             slots[pos] = PortInfo(
                 name=stem,
                 direction=direction,
@@ -293,12 +389,89 @@ def _group_ports_into_buses(ports_list):
                 is_bus=True,
                 bus_msb=max_i,
                 bus_lsb=min_i,
-                bit_map=bit_map
+                bit_map=bit_map,
+                bit_nets={idx: p.spice_analog_net for idx, p in items.items()}
             )
         else:
-            slots[pos] = items[0][1]
+            slots[pos] = next(iter(items.values()))
 
     return [slots[k] for k in sorted(slots.keys())]
+
+
+def _gate_nets(digital_gates):
+    """Return (nets read by the gates, nets driven by them)."""
+    used, driven = [], []
+    for inst, model in digital_gates:
+        prim = xp.get_primitive(model.model_type)
+        resolve = _resolve_combinational_ports if xp.is_combinational(model.model_type) \
+            else _resolve_sequential_ports
+        gate_in, gate_out = resolve(inst, prim)
+        used.extend(gate_in)
+        driven.extend(gate_out)
+    return used, driven
+
+
+def _bridge_links(top_instances, adc_bridges, dac_bridges, constants):
+    """Return buffers for the bridges that are not at the edge of the design."""
+    try:
+        from .spice_parser import Instance, ModelDef
+    except ImportError:
+        from spice_parser import Instance, ModelDef
+
+    top = {id(inst) for inst in top_instances}
+    dac_nets = {net for bridge in dac_bridges for group in bridge.port_groups[1:2] for net in group}
+    links = []
+    for bridge in adc_bridges + dac_bridges:
+        if len(bridge.port_groups) < 2:
+            continue
+        is_adc = any(bridge is adc for adc in adc_bridges)
+        for bit, (source, target) in enumerate(zip(*bridge.port_groups[:2])):
+            if id(bridge) in top and not (is_adc and source in dac_nets):
+                continue
+            if source in constants or source.lower() in ("0", "gnd") or target.lower() in ("0", "gnd"):
+                continue
+            name = f"{bridge.name}_{bit}"
+            links.append((Instance(name, [[source], [target]], name), ModelDef(name, "d_buffer")))
+    return links
+
+
+def _drop_repeated_gates(gates):
+    """Remove gates that are drawn twice in parallel, and refuse nets where drivers can fight."""
+    seen, names, kept, drivers = set(), set(), [], {}
+    for gate in gates:
+        key = (gate.model_type, tuple(gate.inputs), tuple(gate.outputs))
+        if gate.block is None and key in seen:
+            continue
+        seen.add(key)
+        # Gates can share one .model line, which gives them the same name
+        name, number = gate.inst_name, 1
+        while gate.inst_name in names:
+            number += 1
+            gate.inst_name = f"{name}_{number}"
+        names.add(gate.inst_name)
+        kept.append(gate)
+        if gate.block is None:
+            for net in gate.outputs:
+                if not net.startswith("1'b"):
+                    drivers.setdefault(net, []).append(gate)
+    for net, on_net in drivers.items():
+        if len(on_net) > 1 and any(gate.model_type != "d_tristate" for gate in on_net):
+            blocks = ", ".join(f"'{gate.inst_name}'" for gate in on_net[:5])
+            raise IncompleteNetlistError(f"The outputs of {blocks} are connected together (net '{net}').")
+    return kept
+
+
+def _open_inputs(digital_gates, custom_blocks, custom_outputs, adc_bridges, macros, known):
+    """Return {net: "1'b0"} for gate inputs that nothing drives. ngspice reads an unconnected
+    digital node as 0, while synthesis would be free to pick any value."""
+    used, gate_outputs = _gate_nets(digital_gates)
+    driven = set(known) | custom_outputs | set(gate_outputs)
+    for inst, _ in custom_blocks:
+        used.extend(net for group in inst.port_groups for net in group)
+    for bridge in adc_bridges:
+        driven.update(net for group in bridge.port_groups[1:2] for net in group)
+    outside = {net for macro in macros for net in macro.nets}
+    return {net: "1'b0" for net in used if net not in driven and net not in outside}
 
 
 # ── Core Extraction ───────────────────────────────────────────────
@@ -330,48 +503,75 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
     # net-name substitution based on port binding.
     all_instances = list(parsed_netlist.instances)
     macro_instances = []
+    inner_constants = {}
+    raw_nets = {net for inst in all_instances for group in inst.port_groups for net in group}
+    raw_nets.update(net for inst in parsed_netlist.subckt_instances for net in inst.nets)
+    raw_nets.update(net for source in parsed_netlist.voltage_sources for net in (source.net_plus, source.net_minus))
+    supplies = {net for net in raw_nets if net.lower() == "vcc"}
 
     for si in parsed_netlist.subckt_instances:
         subckt = parsed_netlist.subcircuits.get(si.subckt_name)
         if _is_flattenable_subcircuit(subckt, parsed_netlist.subcircuits, models):
+            _check_pins(si, subckt)
             # Build port mapping: subckt_port → actual_net
             port_map = {}
             for formal, actual in zip(subckt.ports, si.nets):
-                port_map[formal] = actual
+                port_map.setdefault(formal.lower(), actual)  # ngspice uses the first matching pin
 
             # Recursively flatten nested subcircuits inside this subckt
             _flatten_subckt(
                 subckt, port_map, si.name, all_instances, models,
-                parsed_netlist.subcircuits
+                parsed_netlist.subcircuits, inner_constants, raw_nets
             )
         else:
             # Macro, memory block, or external blackbox module
             inst_legal = legalize_name(si.name)
             subckt_legal = legalize_name(si.subckt_name)
             if subckt is not None and subckt.ports:
-                pmap = {legalize_name(formal): legalize_name(actual) for formal, actual in zip(subckt.ports, si.nets)}
+                pmap, pin_names, used_pins = {}, {}, set()
+                for formal, actual in zip(subckt.ports, si.nets):
+                    pin = formal.lower()
+                    if pin not in pin_names:
+                        pin_names[pin] = _unique_name(legalize_name(formal), used_pins)
+                    pmap[pin_names[pin]] = actual
                 macro_instances.append(MacroInstance(
                     inst_name=inst_legal,
                     subckt_name=subckt_legal,
                     port_map=pmap,
-                    nets=[legalize_name(n) for n in si.nets]
+                    nets=si.nets
                 ))
             else:
                 macro_instances.append(MacroInstance(
                     inst_name=inst_legal,
                     subckt_name=subckt_legal,
                     port_map=None,
-                    nets=[legalize_name(n) for n in si.nets]
+                    nets=si.nets
                 ))
+
+    # VCC becomes an input port in a schematic with bridges. Without them it is a fixed level.
+    has_bridges = any(
+        models.get(inst.model_name) and xp.is_bridge(models[inst.model_name].model_type)
+        for inst in parsed_netlist.instances
+    )
+    for net in supplies:
+        inner_constants.pop(net, None)
+        if not has_bridges:
+            low = any(source.net_plus == net and source.dc_value is not None and source.dc_value <= 0
+                      for source in parsed_netlist.voltage_sources)
+            inner_constants[net] = "1'b0" if low else "1'b1"
 
     # Classify instances by role
     adc_bridges = []   # input boundary
     dac_bridges = []   # output boundary
     digital_gates = [] # actual gates
+    not_converted = []
+    ties = []          # (instance, constant) of d_pullup / d_pulldown
+    custom_blocks = [] # (instance, VerilogBlock)
 
     for inst in all_instances:
         model = models.get(inst.model_name)
         if model is None:
+            not_converted.append(f"'{inst.name}' (model '{inst.model_name}' is not defined)")
             continue
 
         mtype = model.model_type
@@ -383,11 +583,77 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                 dac_bridges.append(inst)
         elif xp.is_digital_gate(mtype):
             digital_gates.append((inst, model))
+        elif mtype in xp.TIE_CELLS:
+            ties.append((inst, xp.TIE_CELLS[mtype]))
+        else:
+            block = find_block(mtype, [model.source_dir, parsed_netlist.source_dir])
+            if block is None:
+                not_converted.append(f"'{inst.name}' (type '{mtype}')")
+            elif [len(g) for g in inst.port_groups] != [width for _, _, width in block.ports]:
+                not_converted.append(f"'{inst.name}' (its pins do not match module '{block.module}')")
+            else:
+                custom_blocks.append((inst, block))
 
-    if not digital_gates and not macro_instances:
+    # A bridge inside a chip, or between two chips, only joins two names of one signal
+    links = _bridge_links(parsed_netlist.instances, adc_bridges, dac_bridges, set(inner_constants))
+    digital_gates.extend(links)
+
+    if not digital_gates and not macro_instances and not custom_blocks and not not_converted:
         raise RuntimeError(
             "No digital gates or subcircuit macros found in netlist. "
             "This appears to be an analog-only or mixed-signal circuit."
+        )
+
+    custom_outputs = {
+        net for inst, block in custom_blocks
+        for group, (mode, _, _) in zip(inst.port_groups, block.ports) if mode == "output"
+        for net in group
+    }
+
+    # A pull-up or pull-down is a weak driver. Alone on its net it gives a constant, and on a
+    # tri-state net the value while no buffer is enabled. A gate or an input pin overrides it.
+    pulled_nets = {}
+    pulled_tristates = {}  # net → its d_tristate drivers as (data, enable)
+    if ties:
+        strong = set()
+        for inst, model in digital_gates:
+            prim = xp.get_primitive(model.model_type)
+            resolve = _resolve_combinational_ports if xp.is_combinational(model.model_type) \
+                else _resolve_sequential_ports
+            gate_in, gate_out = resolve(inst, prim)
+            if model.model_type == "d_tristate" and len(gate_in) == 2 and gate_out:
+                pulled_tristates.setdefault(gate_out[0], []).append(tuple(gate_in))
+            else:
+                strong.update(gate_out)
+        for bridge in adc_bridges:
+            strong.update(net for group in bridge.port_groups[1:2] for net in group)
+        unknown = set(custom_outputs)  # may be high impedance
+        # Without a testbench the pins of the subcircuit become module ports. The pins of a
+        # block that stays a black box may be outputs.
+        pins = set()
+        for si in parsed_netlist.subckt_instances:
+            subckt = parsed_netlist.subcircuits.get(si.subckt_name)
+            if not _is_flattenable_subcircuit(subckt, parsed_netlist.subcircuits, models):
+                unknown.update(si.nets)
+            elif not has_bridges:
+                pins.update(si.nets)
+        pulls = {}
+        for inst, constant in ties:
+            net = inst.port_groups[0][0]
+            if net in strong:
+                continue
+            if net in unknown or pulls.setdefault(net, constant) != constant:
+                not_converted.append(f"'{inst.name}' (pull-up/pull-down on net '{net}' with an unknown driver)")
+        pulled_tristates = {net: drivers for net, drivers in pulled_tristates.items() if net in pulls}
+        pulled_nets = {net: value for net, value in pulls.items() if net not in pulled_tristates and net not in pins}
+    else:
+        pulls = {}
+    if not_converted:
+        more = f" and {len(not_converted) - 5} more" if len(not_converted) > 5 else ""
+        raise IncompleteNetlistError(
+            f"These blocks have no digital logic equivalent: {', '.join(not_converted[:5])}{more}. "
+            "Use eSim's digital gates and flip-flops. For your own Verilog block, put its .v file next "
+            "to the netlist."
         )
 
     # ── Step 1: Detect constant tie-off nets ─────────────────────────
@@ -402,7 +668,7 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
     # Build: analog_net → constant value ("1'b0" or "1'b1")
     _INTERNAL_NET_RE = re.compile(r'^net-_u\d+-pad\d+_$', re.IGNORECASE)
 
-    constant_analog_nets = {}
+    constant_analog_nets = {"0": "1'b0", "gnd": "1'b0", "GND": "1'b0", **inner_constants}
     for vs in parsed_netlist.voltage_sources:
         if vs.is_pulse:
             continue  # pulse sources are clocks, not tie-offs
@@ -414,14 +680,17 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
 
     # Trace constant analog nets through adc_bridges to find the
     # corresponding digital-side constant nets.
-    constant_digital_nets = {}  # digital_net → "1'b0" / "1'b1"
+    constant_digital_nets = dict(pulled_nets)  # digital_net → "1'b0" / "1'b1"
+    constant_digital_nets.update({net: inner_constants[net] for net in supplies if net in inner_constants})
     for bridge in adc_bridges:
         groups = bridge.port_groups
         if len(groups) >= 2:
             analog_nets = groups[0]
             digital_nets = groups[1]
             for analog, digital in zip(analog_nets, digital_nets):
-                if analog in constant_analog_nets:
+                if analog.lower() == "gnd":
+                    constant_digital_nets[digital] = "1'b0"
+                elif analog in constant_analog_nets:
                     constant_digital_nets[digital] = \
                         constant_analog_nets[analog]
 
@@ -438,10 +707,14 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
     output_ports = []  # PortInfo list
     input_digital_nets = set()
     output_digital_nets = set()
+    used_names = set()
+    input_aliases = {}
 
     if top_level_bridges:
-        seen_in_names = set()
-        seen_out_names = set()
+        seen_inputs = {}
+        seen_outputs = set()
+        link_inputs = [inst.port_groups[0][0] for inst, _ in links]
+        link_outputs = {inst.port_groups[1][0] for inst, _ in links}
 
         # DAC bridges first to identify true output ports
         for bridge in top_level_bridges:
@@ -453,10 +726,10 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                     for digital, analog in zip(digital_nets, analog_nets):
                         if analog.lower() == "gnd":
                             continue
-                        legal = legalize_name(analog)
-                        if legal in seen_out_names:
+                        if analog in seen_outputs:
                             continue
-                        seen_out_names.add(legal)
+                        seen_outputs.add(analog)
+                        legal = _unique_name(legalize_name(analog), used_names)
                         output_ports.append(PortInfo(
                             name=legal,
                             direction="output",
@@ -475,19 +748,39 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                     for analog, digital in zip(analog_nets, digital_nets):
                         if analog.lower() == "gnd":
                             continue
-                        if analog in constant_analog_nets:
+                        if analog in constant_analog_nets or digital in link_outputs:
                             continue
-                        legal = legalize_name(analog)
-                        if legal in seen_in_names or legal in seen_out_names:
+                        if analog in seen_outputs:
                             continue
-                        seen_in_names.add(legal)
+                        input_digital_nets.add(digital)
+                        if analog in seen_inputs:
+                            input_aliases[digital] = seen_inputs[analog]
+                            continue
+                        legal = _unique_name(legalize_name(analog), used_names)
+                        seen_inputs[analog] = legal
                         input_ports.append(PortInfo(
                             name=legal,
                             direction="input",
                             spice_analog_net=analog,
                             spice_digital_net=digital,
                         ))
-                        input_digital_nets.add(digital)
+
+        # Chips with their own bridges connect to the analog nets of the schematic directly
+        used, driven = _gate_nets(digital_gates)
+        outer = [net for si in parsed_netlist.subckt_instances for net in si.nets if not net.startswith("__nc_")]
+        for net in dict.fromkeys(outer):
+            if net in constant_analog_nets or net in seen_inputs or net in seen_outputs:
+                continue
+            if net in link_inputs and net not in driven:
+                legal = _unique_name(legalize_name(net), used_names)
+                seen_inputs[net] = legal
+                input_ports.append(PortInfo(legal, "input", net, net))
+                input_digital_nets.add(net)
+            elif net in link_outputs and net not in used:
+                legal = _unique_name(legalize_name(net), used_names)
+                seen_outputs.add(net)
+                output_ports.append(PortInfo(legal, "output", net, net))
+                output_digital_nets.add(net)
 
     else:
         # ── Step 2b: Port identification for standalone subcircuits ──
@@ -517,12 +810,19 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
         for mi in macro_instances:
             if mi.port_map:
                 for formal, actual in mi.port_map.items():
-                    if any(term in formal.lower() for term in ("out", "dout", "q", "data_out", "rdata", "valid")):
+                    if actual == legalize_name(actual) and any(
+                        term in formal.lower() for term in ("out", "dout", "q", "data_out", "rdata", "valid")
+                    ):
                         macro_out_nets.add(actual)
             elif mi.nets:
                 for n in mi.nets:
-                    if any(term in n.lower() for term in ("out", "dout", "data_out", "rdata")):
-                        macro_out_nets.add(legalize_name(n))
+                    if n == legalize_name(n) and any(term in n.lower() for term in ("out", "dout", "data_out", "rdata")):
+                        macro_out_nets.add(n)
+
+        for inst, _ in custom_blocks:
+            all_gate_inputs.update(net for group in inst.port_groups for net in group)
+        all_gate_inputs -= custom_outputs
+        all_gate_outputs |= custom_outputs
 
         all_outputs = all_gate_outputs | dac_bridge_outputs | macro_out_nets
 
@@ -548,7 +848,7 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                         seen_cand.add(net)
 
         for net in candidate_nets:
-            legal_name = legalize_name(net)
+            legal_name = _unique_name(legalize_name(net), used_names)
             if net in all_outputs:
                 output_ports.append(PortInfo(
                     name=legal_name,
@@ -568,29 +868,52 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
 
     # Build net-name mapping: digital_net → port_name
     # For nets that cross a bridge, use the analog-side name (human-readable)
-    net_to_port = {}
-    for p in input_ports:
+    net_to_port = dict(input_aliases)
+    for p in input_ports + output_ports:
         net_to_port[p.spice_digital_net] = p.name
-    for p in output_ports:
-        net_to_port[p.spice_digital_net] = p.name
+    analog_ports = {p.spice_analog_net: p.name for p in input_ports + output_ports}
+    for net, name in analog_ports.items():
+        net_to_port.setdefault(net, name)
 
     # Consolidate scalar vector bits into multi-bit vector buses ([31:0], [63:0], etc.)
-    input_ports = _group_ports_into_buses(input_ports)
-    output_ports = _group_ports_into_buses(output_ports)
+    input_bits = input_ports
+    input_ports = _group_ports_into_buses(input_ports, used_names)
+    output_ports = _group_ports_into_buses(output_ports, used_names)
 
     # ── Step 3: Build gate instances ──────────────────────────────
 
     all_nets = set()
+    pulled_done = set()
     gate_instances = []
     has_sequential = False
 
+    constant_digital_nets.update(_open_inputs(
+        digital_gates, custom_blocks, custom_outputs, adc_bridges, macro_instances,
+        input_digital_nets | set(analog_ports) | set(constant_digital_nets),
+    ))
+
+    # Map net names: if a net crosses a bridge, use the port name;
+    # if it's a constant tie-off, use the constant literal.
+    net_names = dict(net_to_port)
+
+    def _name_net(net):
+        if net not in net_names:
+            net_names[net] = _unique_name(legalize_name(net), used_names)
+        return net_names[net]
+
+    def _map_net(net):
+        if net in constant_digital_nets:
+            return constant_digital_nets[net]
+        return _name_net(net)
+
     for mi in macro_instances:
+        all_nets.update(mi.nets)
+        mi.nets = [_name_net(net) for net in mi.nets]
         if mi.port_map:
-            for net in mi.port_map.values():
-                all_nets.add(net)
-        if mi.nets:
-            for net in mi.nets:
-                all_nets.add(net)
+            mi.port_map = {formal: _name_net(net) for formal, net in mi.port_map.items()}
+
+    for net, drivers in pulled_tristates.items():
+        all_nets.update([net, *(n for driver in drivers for n in driver)])
 
     for inst, model in digital_gates:
         mtype = model.model_type
@@ -614,12 +937,17 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
             # Build pin_map for the emitter (pin_name → net)
             pin_map = _build_sequential_pin_map(inst, prim)
 
-        # Map net names: if a net crosses a bridge, use the port name;
-        # if it's a constant tie-off, use the constant literal.
-        def _map_net(net):
-            if net in constant_digital_nets:
-                return constant_digital_nets[net]
-            return net_to_port.get(net, legalize_name(net))
+        if mtype == "d_tristate" and gate_outputs and gate_outputs[0] in pulled_tristates:
+            net = gate_outputs[0]
+            drivers = pulled_tristates[net]
+            if drivers[0] == tuple(gate_inputs) and net not in pulled_done:
+                pulled_done.add(net)
+                gate_instances.append(GateInstance(
+                    inst_name=inst.model_name, gate_type="pulled", model_type=mtype,
+                    inputs=[_map_net(n) for driver in drivers for n in driver] + [pulls[net]],
+                    outputs=[_map_net(net)],
+                ))
+            continue
 
         mapped_inputs = []
         for net in gate_inputs:
@@ -634,6 +962,18 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
         # Remap pin_map values too
         if pin_map:
             pin_map = {k: _map_net(v) for k, v in pin_map.items()}
+            set_, reset = pin_map.get("set", "1'b0"), pin_map.get("reset", "1'b0")
+            if "1'b1" in (set_, reset):
+                # Held in set or reset all the time, so the output never follows the clock
+                held = "1'b1" if set_ == "1'b1" else set_
+                for pin, gate in (("q", "buf"), ("qbar", "not")):
+                    if pin_map.get(pin) and pin_map[pin] not in ("1'b0", "1'b1"):
+                        gate_instances.append(GateInstance(
+                            inst_name=f"{inst.model_name}_{pin}_held", gate_type=gate,
+                            model_type="d_buffer" if gate == "buf" else "d_inverter",
+                            inputs=[held], outputs=[pin_map[pin]],
+                        ))
+                continue
 
         gate_instances.append(GateInstance(
             inst_name=inst.model_name,
@@ -643,6 +983,30 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
             outputs=mapped_outputs,
             pin_map=pin_map,
         ))
+
+    for inst, block in custom_blocks:
+        connections = []
+        for group, (_, port, _) in zip(inst.port_groups, block.ports):
+            all_nets.update(group)
+            connections.append((port, [_map_net(net) for net in group]))
+        clock = dict(connections).get(block.clock)
+        has_sequential = has_sequential or bool(clock)
+        gate_instances.append(GateInstance(
+            inst_name=inst.model_name, gate_type="custom", model_type=block.module.lower(),
+            inputs=[n for (_, nets), (mode, _, _) in zip(connections, block.ports) if mode == "input" for n in nets],
+            outputs=[n for (_, nets), (mode, _, _) in zip(connections, block.ports) if mode == "output" for n in nets],
+            pin_map={"clk": clock[0]} if clock else None, block=block, connections=connections,
+        ))
+
+    gate_instances = _drop_repeated_gates(gate_instances)
+
+    # An output that shows a constant still needs a driver
+    for net, constant in constant_digital_nets.items():
+        if net in output_digital_nets:
+            gate_instances.append(GateInstance(
+                inst_name=f"tie_{net_to_port[net]}", gate_type="buf", model_type="d_buffer",
+                inputs=[constant], outputs=[net_to_port[net]],
+            ))
 
     # ── Step 4: Classify internal wires ───────────────────────────
 
@@ -654,9 +1018,10 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
     constant_literals = set(constant_digital_nets.values())
 
     internal_wires = set()
-    for net in all_nets:
-        legalized = _map_net(net) if net in constant_digital_nets \
-            else net_to_port.get(net, legalize_name(net))
+    macro_nets = {net for mi in macro_instances for net in mi.nets}
+    internal_wires.update(macro_nets - port_names)
+    for net in sorted(all_nets):
+        legalized = _map_net(net)
         if legalized not in port_names and legalized not in constant_literals:
             internal_wires.add(legalized)
 
@@ -667,70 +1032,77 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                 if s_net not in port_names and s_net not in constant_literals:
                     internal_wires.add(s_net)
 
-    # ── Step 5: Clock detection (from pulse sources) ──────────────
-    # Only detect clock if the circuit has sequential elements.
+    # ── Step 5: Trace the sequential clock pins back to input ports ──
+    clock_ports = {p.name: p.name for p in input_bits}
+    for port in input_ports:
+        for idx, bit in port.bit_map.items():
+            clock_ports[bit] = f"{port.name}[{idx}]"
 
-    clock_net = None
-    clock_period = None
-    if has_sequential:
-        for vs in parsed_netlist.voltage_sources:
-            if vs.is_pulse:
-                # Trace this voltage source's net through adc_bridge
-                for bridge in adc_bridges:
-                    groups = bridge.port_groups
-                    if len(groups) >= 2:
-                        analog_nets = groups[0]
-                        digital_nets = groups[1]
-                        if vs.net_plus in analog_nets:
-                            idx = analog_nets.index(vs.net_plus)
-                            if idx < len(digital_nets):
-                                clock_net = legalize_name(vs.net_plus)
-                                # pulse params: v1 v2 td tr tf pw period
-                                if len(vs.pulse_params) >= 7:
-                                    try:
-                                        clock_period = float(
-                                            vs.pulse_params[6]
-                                        )
-                                    except ValueError:
-                                        pass
-                                break
+    port_by_analog = {p.spice_analog_net: clock_ports[p.name] for p in input_bits}
+    pulse_sources = [
+        (port_by_analog[source.net_plus], source) for source in parsed_netlist.voltage_sources
+        if source.is_pulse and source.net_plus in port_by_analog
+    ]
+    pulsed_ports = {port for port, _ in pulse_sources}
+    comb_inputs = {
+        g.outputs[0]: list(dict.fromkeys(g.inputs)) for g in gate_instances
+        if g.model_type in xp.COMBINATIONAL_GATES and len(g.outputs) == 1
+    }
 
-    # ── Step 5b: Infer root clock if not found from pulse source ─
-    input_port_names = {p.name for p in input_ports}
-    # Trace single-input combinational gates (inverters/buffers)
-    net_alias = {}
-    for g in gate_instances:
-        if g.model_type in xp.COMBINATIONAL_GATES and len(g.inputs) == 1 and len(g.outputs) == 1:
-            net_alias[g.outputs[0]] = g.inputs[0]
+    def _clk_score(name):
+        name = name.lower()
+        if "clk" in name or "clock" in name:
+            return 0
+        if name in ("in", "cp", "pin_1", "pin1"):
+            return 1
+        return 2
 
-    def _resolve_to_root(n):
+    def _resolve_to_root(net):
         visited = set()
-        curr = n
-        while curr not in input_port_names and curr in net_alias and curr not in visited:
-            visited.add(curr)
-            curr = net_alias[curr]
-        return curr
+        while net not in clock_ports and net not in visited and len(comb_inputs.get(net, [])) == 1:
+            visited.add(net)
+            net = comb_inputs[net][0]
+        return net
 
-    if has_sequential and not clock_net:
-        clk_candidates = []
-        for g in gate_instances:
-            if g.pin_map and "clk" in g.pin_map:
-                raw_clk = g.pin_map["clk"]
-                root_cand = _resolve_to_root(raw_clk)
-                if root_cand in input_port_names and root_cand not in clk_candidates:
-                    clk_candidates.append(root_cand)
+    def _clock_roots(net):
+        pending, visited, roots = [net], set(), []
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            if current in clock_ports:
+                roots.append(clock_ports[current])
+            else:
+                pending.extend(reversed(comb_inputs.get(current, [])))
+        if len(roots) <= 1:
+            return roots
+        # A multi-input gate can have select or enable inputs alongside the clock.
+        return [port for port in roots if port in pulsed_ports or _clk_score(port) == 0]
 
-        if clk_candidates:
-            def _clk_score(n):
-                nl = n.lower()
-                if "clk" in nl or "clock" in nl:
-                    return 0
-                if nl in ("in", "cp", "pin_1", "pin1"):
-                    return 1
-                return 2
+    roots_by_pin, direct_clocks = {}, []
+    for gate in gate_instances:
+        pins = gate.pin_map or {}
+        net = pins.get("clk") or pins.get("enable")
+        if net and net not in roots_by_pin:
+            roots_by_pin[net] = _clock_roots(net)
+        if pins.get("clk"):
+            direct = clock_ports.get(_resolve_to_root(net))
+            if direct:
+                direct_clocks.append(direct)
+    candidates = list(dict.fromkeys(port for roots in roots_by_pin.values() for port in roots))
 
-            clk_candidates.sort(key=_clk_score)
-            clock_net = clk_candidates[0]
+    clock_net, clock_periods = None, {}
+    for port, source in pulse_sources:
+        if port in candidates:
+            clock_net = port
+            if len(source.pulse_params) >= 7:
+                period = parse_time(source.pulse_params[6])
+                if period is not None and period > 0 and math.isfinite(period * 1e9):
+                    clock_periods[port] = period
+
+    if not clock_net and candidates:
+        clock_net = min(direct_clocks or candidates, key=_clk_score)
 
     # ── Step 6: Multi-clock & Ripple Counter (Generated Clock) Detection ──
     generated_clocks = []
@@ -770,11 +1142,13 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
             raw_clk = g.pin_map.get("clk")
             if raw_clk:
                 root_p = _resolve_to_root(raw_clk)
-                if root_p in input_port_names:
+                roots = roots_by_pin.get(raw_clk, [])
+                if roots:
+                    master = clock_net if clock_net in roots else roots[0]
                     clock_divides[root_p] = 1
-                    clock_master[root_p] = root_p
+                    clock_master[root_p] = master
                     clock_divides[raw_clk] = 1
-                    clock_master[raw_clk] = root_p
+                    clock_master[raw_clk] = master
                 elif raw_clk not in gate_output_map and root_p not in gate_output_map:
                     # Clock is not driven by any sequential element: it is a primary root clock
                     clock_divides[raw_clk] = 1
@@ -798,7 +1172,8 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                     for pin in ("q", "qbar"):
                         out_net = g.pin_map.get(pin)
                         if out_net and out_net not in ("1'b0", "1'b1") and not out_net.startswith("__nc_"):
-                            if out_net not in clock_divides or clock_divides[out_net] != new_div:
+                            # Set each net once: a flip-flop loop would double the factor forever.
+                            if out_net not in clock_divides:
                                 clock_divides[out_net] = new_div
                                 clock_master[out_net] = mport
                                 changed = True
@@ -831,6 +1206,7 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
                     divide_by=div,
                     driver_gate=drv_gate.inst_name,
                     driver_pin=drv_pin,
+                    driver_register=drv_gate.pin_map.get("q"),
                 ))
 
     legalized_mod_name = legalize_name(module_name)
@@ -841,9 +1217,11 @@ def extract_circuit(parsed_netlist, module_name, needs_escape=False):
         gates=gate_instances,
         constant_nets=constant_digital_nets,
         clock_net=clock_net,
-        clock_period=clock_period,
+        clock_period=clock_periods.get(clock_net),
         needs_escape=needs_escape,
         generated_clocks=generated_clocks,
+        other_clocks=[port for port in candidates if port != clock_net],
+        clock_periods=clock_periods,
         macro_instances=macro_instances,
     )
 

@@ -540,6 +540,33 @@ def diagnose_stage_failure(log_text: str, stage_name: str = "flow") -> dict:
             "snippet": match_line.strip()
         }
 
+    # Netlist that cannot become Verilog: the flow has not started yet
+    match_line = next((l for l in lines if any(k in l for k in (
+        "no digital logic", "are connected together (net", "nets to subcircuit", "Add its .sub file"))), "").strip()
+    if match_line:
+        reason = match_line.split("Pipeline exception:")[-1].strip()
+        if "next to the netlist" in reason:
+            action = ("If these are your own Verilog blocks, copy their .v files into the project folder and run again. "
+                      "If they are analog parts, remove them or use a digital circuit.")
+        elif "analog" in reason:
+            action = "Use a version of this subcircuit that is made only of digital gates, or start from a Verilog file."
+        elif ".sub file" in reason:
+            action = "Copy the missing .sub file into the project folder and run again."
+        elif "connected together" in reason:
+            action = "Open the schematic and make sure that only one output drives this net."
+        else:
+            action = "Correct the subcircuit in the schematic, then convert it to Ngspice again."
+        return {
+            "has_diagnostic": True,
+            "error_tag": "NETLIST-CONVERSION",
+            "stage": stage_name,
+            "title": "Netlist Cannot Be Converted to Verilog",
+            "problem": "The flow did not start, because part of the circuit has no Verilog equivalent.",
+            "root_cause": reason,
+            "action": action,
+            "snippet": match_line
+        }
+
     # Generic Fallback: Search for any lines starting with ERROR, [ERROR], or Error:
     error_lines = [
         l for l in lines

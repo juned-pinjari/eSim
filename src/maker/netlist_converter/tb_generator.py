@@ -31,14 +31,15 @@ Features:
 
 import os
 import re
+import math
 from typing import Optional, Dict, Any, List
 
 try:
     from .circuit_graph import DigitalCircuit, PortInfo, legalize_name
-    from .spice_parser import ParsedNetlist, VoltageSource
+    from .spice_parser import ParsedNetlist, VoltageSource, parse_time
 except ImportError:
     from circuit_graph import DigitalCircuit, PortInfo, legalize_name
-    from spice_parser import ParsedNetlist, VoltageSource
+    from spice_parser import ParsedNetlist, VoltageSource, parse_time
 
 
 # Multipliers for standard SPICE engineering suffixes
@@ -96,7 +97,7 @@ def normalize_to_ns(time_val_sec: float) -> int:
     - If in milliseconds (1e-3 to 1.0 s): scaled via 1e3 (e.g. 20ms -> 20 ns)
     - If unitless >= 1.0 (e.g. 20, 40): treated directly as nanoseconds.
     """
-    if time_val_sec <= 0.0:
+    if not math.isfinite(time_val_sec) or time_val_sec <= 0.0:
         return 0
     if time_val_sec >= 1.0:
         return max(1, int(round(time_val_sec)))
@@ -111,12 +112,8 @@ def normalize_to_ns(time_val_sec: float) -> int:
 
 def _find_matching_vsource(port: PortInfo, parsed_netlist: ParsedNetlist) -> Optional[VoltageSource]:
     """Find the SPICE voltage source driving a given input port."""
-    port_legal = port.name
-    port_analog = getattr(port, "spice_analog_net", port.name)
-
     for vs in parsed_netlist.voltage_sources:
-        vs_net = vs.net_plus
-        if vs_net == port_analog or legalize_name(vs_net) == port_legal:
+        if vs.net_plus.lower() == port.spice_analog_net.lower():
             return vs
 
     return None
@@ -284,7 +281,17 @@ def emit_testbench(
     recorded_periods = []
     unassigned_inputs = []
 
+    # Each bit of a bus has its own source in the netlist
+    stimuli = []
     for inp in input_ports:
+        if inp.bit_map:
+            stimuli.extend(
+                PortInfo(f"{inp.name}[{idx}]", "input", net, "")
+                for idx, net in sorted(inp.bit_nets.items()))
+        else:
+            stimuli.append(inp)
+
+    for inp in stimuli:
         is_clock = (inp.name == clock_port_name)
         vs = _find_matching_vsource(inp, parsed_netlist)
 
@@ -292,8 +299,9 @@ def emit_testbench(
             # Dedicated Clock Generator
             clk_per_ns = 20
             if vs and vs.is_pulse and len(vs.pulse_params) >= 7:
-                raw_per = parse_spice_eng_value(vs.pulse_params[6])
-                clk_per_ns = normalize_to_ns(raw_per)
+                raw_per = parse_time(vs.pulse_params[6])
+                if raw_per is not None and raw_per > 0 and math.isfinite(raw_per):
+                    clk_per_ns = normalize_to_ns(raw_per)
             elif circuit.clock_period:
                 clk_per_ns = max(2, int(round(circuit.clock_period)))
 
@@ -325,9 +333,7 @@ def emit_testbench(
             # Pulse source
             v1_raw = parse_spice_eng_value(vs.pulse_params[0])
             v2_raw = parse_spice_eng_value(vs.pulse_params[1])
-            td_raw = parse_spice_eng_value(vs.pulse_params[2])
-            pw_raw = parse_spice_eng_value(vs.pulse_params[5])
-            per_raw = parse_spice_eng_value(vs.pulse_params[6])
+            td_raw, pw_raw, per_raw = (parse_time(vs.pulse_params[i]) or 0.0 for i in (2, 5, 6))
 
             v1_bit = 1 if v1_raw >= 2.0 else 0
             v2_bit = 1 if v2_raw >= 2.0 else 0
